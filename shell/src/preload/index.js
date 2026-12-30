@@ -18,5 +18,8 @@ contextBridge.exposeInMainWorld('sass', {
     info: () => call('app:info'),
     enter: () => call('app:enter')
   },
+  relay: {
+    onNotice: (cb) => ipcRenderer.on('relay:notice', (_e, t) => cb(t))
+  },
   onLicenceChange: (cb) => ipcRenderer.on('licence:changed', (_e, s) => cb(s))
 });

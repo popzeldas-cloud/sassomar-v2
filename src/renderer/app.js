@@ -7,9 +7,45 @@ const esc = (v) => String(v === null || v === undefined ? '' : v).replace(/[&<>"
 const dt = (ts) => (ts ? new Date(Number(ts)).toLocaleString('fr-FR', { dateStyle: 'short', timeStyle: 'short' }) : '—');
 
 const S = { status: null, info: null, clients: [], devices: [], logs: [], stats: null, view: 'dash', editing: null,
+  clientQuery: '', logQuery: '', logType: '',
   deviceClient: null, devicePending: [], expandedClient: null, deviceQuery: '', editingDevice: null,
   factory: { status: null, building: false, dist: null, artifacts: [] },
-  keygen: { status: null, list: [], lastKey: '', lastLid: '', clientId: null } };
+  keygen: { status: null, list: [], lastKey: '', lastLid: '', clientId: null, revokes: [], query: '', page: 1 },
+  relay: { configured: false, url: '', posts: [], unknown: [], error: '', busy: false, lastOk: 0, picks: {}, timer: null,
+    query: '', pageUnknown: 1, pagePosts: 1 } };
+
+const PAGE_SIZE = 5;
+
+function pagerSlice(items, page) {
+  const pages = Math.max(1, Math.ceil(items.length / PAGE_SIZE));
+  const p = Math.min(Math.max(1, Math.floor(Number(page)) || 1), pages);
+  return { pages, page: p, items: items.slice((p - 1) * PAGE_SIZE, p * PAGE_SIZE) };
+}
+
+const LOG_LABELS = {
+  acces: ['Accès', 'ok'],
+  demarrage: ['Démarrage', 'ok'],
+  'demarrage-verrouille': ['Démarrage refusé', 'bad'],
+  activation: ['Activation', 'ok'],
+  'activation-cli': ['Activation (CLI)', 'ok'],
+  'activation-cli-echouee': ['Activation CLI échouée', 'bad'],
+  rattache: ['Poste rattaché', 'gold'],
+  modifie: ['Appareil modifié', 'neutral'],
+  bloque: ['Machine bloquée', 'bad'],
+  autorise: ['Machine autorisée', 'ok'],
+  supprime: ['Machine retirée', 'neutral']
+};
+function logLabel(result) {
+  const r = LOG_LABELS[result] || [String(result || '—'), 'neutral'];
+  return { label: r[0], kind: r[1] };
+}
+function logBadge(result) {
+  const l = logLabel(result);
+  return `<span class="badge ${l.kind}">${esc(l.label)}</span>`;
+}
+function frDate(ts) {
+  return ts ? new Date(Number(ts)).toLocaleDateString('fr-FR') : '—';
+}
 
 function toast(msg, kind = '') {
   const el = document.createElement('div');
@@ -145,6 +181,7 @@ function paintChrome() {
 }
 
 function showView(view) {
+  if (S.view === 'relay' && view !== 'relay') stopRelayPoll();
   if (S.view === 'devices' && view !== 'devices') {
     // Le champ de recherche ne conserve aucune saisie : on repart vierge au retour.
     const f = $('#device-filter');
@@ -161,11 +198,12 @@ function showView(view) {
     dash: ['Tableau de bord', "Vue d'ensemble de votre activité"],
     clients: ['Clients', 'Votre fichier clients, stocké sur ce PC'],
     devices: ['Appareils', 'Machines rattachées à vos clients'],
+    relay: ['Relais', 'Activation à distance des postes clients'],
     factory: ['Usine', 'Compiler un SaaS hors-ligne en .exe ou .apk sous licence'],
     keygen: ['Émission', 'Générer les clés de licence de vos clients'],
-    log: ['Journal', 'Traçabilité des accès et des décisions'],
-    licence: ['Licence', 'État de la protection de cette installation'],
-    settings: ['Réglages', 'Informations affichées et données locales']
+    log: ['Journal', 'Historique des événements de la Console'],
+    licence: ['Licence', 'Licence de cette Console et sécurité du poste'],
+    settings: ['Réglages', 'Relais, données locales et informations']
   };
   $('#view-title').textContent = map[view][0];
   $('#view-sub').textContent = map[view][1];
@@ -178,10 +216,19 @@ function showView(view) {
       .then((list) => { S.keygen.list = list || []; if (S.view === 'devices' && !S.editingDevice) renderDevices(); })
       .catch(() => {});
   }
+  if (view === 'relay') {
+    renderRelay();
+    startRelayPoll();
+    refreshRelay();
+    window.sass.keygen.list().then((list) => { S.keygen.list = list || []; }).catch(() => { S.keygen.list = []; });
+  }
   if (view === 'factory') renderFactory();
   if (view === 'keygen') renderKeygen();
-  if (view === 'log') renderLog();
-  if (view === 'licence') renderLicence();
+  if (view === 'log') refreshLogView();
+  if (view === 'licence') {
+    $('#lic-replace').classList.add('hidden');
+    renderLicence();
+  }
   if (view === 'settings') renderSettings();
 }
 
@@ -197,42 +244,61 @@ async function refreshAll() {
   return true;
 }
 
-function renderDash() {
+async function renderDash() {
   const st = S.status;
   const l = st.licence || {};
   const used = S.devices.filter((d) => d.status === 'autorise').length;
+  const blocked = S.devices.filter((d) => d.status === 'bloque').length;
+  let licences = null;
+  try { licences = await window.sass.keygen.list(); } catch { licences = null; }
+  if (licences) S.keygen.list = licences;
+  const now = Date.now();
+  const active = (licences || []).filter((x) => !x.revoked && !(x.expiresAt && Number(x.expiresAt) <= now)).length;
   const cards = [
-    ['Clients', S.stats.clients, (S.limits.clients > 0 ? 'limite ' + S.limits.clients : 'sans limite'), ''],
-    ['Appareils suivis', S.stats.devices, used + ' autorisés', ''],
-    ['Blocs & alertes', S.stats.blocked, 'machines bloquées', S.stats.blocked ? 'warn' : ''],
-    ['Accès (7 jours)', S.stats.recent, 'événements enregistrés', '']
+    ['Clients', S.stats ? S.stats.clients : 0, (S.limits && S.limits.clients > 0 ? 'limite ' + S.limits.clients : 'sans limite')],
+    ['Machines rattachées', S.stats ? S.stats.devices : 0, blocked ? used + ' autorisée(s) · ' + blocked + ' bloquée(s)' : used + ' autorisée(s)'],
+    ['Licences actives', licences ? active : '—', licences ? 'sur ' + licences.length + ' émise(s)' : 'émission indisponible'],
+    ['Événements (7 jours)', S.stats ? S.stats.recent : 0, 'accès et actions enregistrés']
   ];
-  $('#stat-cards').innerHTML = cards.map(([t, v, s, k]) =>
-    `<div class="card ${k === 'warn' ? 'accent' : ''}"><span>${esc(t)}</span><strong>${esc(v)}</strong><em>${esc(s)}</em></div>`).join('')
-    + `<div class="card accent"><span>Formule</span><strong>${esc(l.plan || '—')}</strong><em>${esc(l.expires || '')}</em></div>`;
+  $('#stat-cards').innerHTML = cards.map(([t, v, s]) =>
+    `<div class="card"><span>${esc(t)}</span><strong>${esc(v)}</strong><em>${esc(s)}</em></div>`).join('')
+    + `<div class="card accent"><span>Licence Console</span><strong>${esc(l.plan || '—')}</strong><em>${esc(l.expires || '')}</em></div>`;
 
   $('#dash-log').innerHTML = table(
-    ['Heure', 'Événement', 'Machine', 'Détail'],
-    S.logs.slice(0, 8).map((r) => [dt(r.ts), `<span class="badge ${r.result === 'acces' || r.result === 'demarrage' ? 'ok' : 'neutral'}">${esc(r.result)}</span>`,
-      `<span class="mono">${esc(r.code || '')}</span>`, esc(r.client_name || r.reason || '')])
-  ) || '<tbody><tr><td class="mini">Aucun événement enregistré pour le moment.</td></tr></tbody>';
+    ['Heure', 'Événement', 'Client / machine', 'Détail'],
+    S.logs.slice(0, 8).map((r) => [dt(r.ts), logBadge(r.result),
+      esc(r.client_name || '') || (r.code ? `<span class="mono">${esc(r.code)}</span>` : '—'),
+      esc(r.reason || '')])
+  ) || '<tbody><tr><td class="mini">Aucun événement pour le moment. Les activations, attributions et modifications s\'afficheront ici.</td></tr></tbody>';
 
-  const plans = S.stats.perPlan || {};
-  const total = Math.max(1, S.stats.clients);
-  $('#plan-bars').innerHTML = ['Standard', 'Pro', 'Business', 'Entreprise'].map((p) => {
-    const n = plans[p] || 0;
-    return `<div><div class="plan-row"><span>${p}</span><b>${n}</b></div><div class="bar"><span data-w="${((n / total) * 100).toFixed(1)}"></span></div></div>`;
-  }).join('');
+  const watch = (licences || []).map((x) => {
+    const exp = x.expiresAt ? Number(x.expiresAt) : 0;
+    const days = exp ? Math.ceil((exp - now) / 86400000) : null;
+    let kind = null;
+    if (x.revoked) kind = ['bad', 'Révoquée'];
+    else if (days !== null && days < 0) kind = ['bad', 'Expirée'];
+    else if (days !== null && days <= 30) kind = ['gold', 'Expire dans ' + days + ' j'];
+    return kind ? { x, kind } : null;
+  }).filter(Boolean).sort((a, b) => (a.x.expiresAt ? Number(a.x.expiresAt) : Infinity) - (b.x.expiresAt ? Number(b.x.expiresAt) : Infinity));
+  $('#dash-watch').innerHTML = licences === null
+    ? '<p class="mini">Liste des licences indisponible sur cette installation.</p>'
+    : !licences.length
+      ? '<p class="mini">Aucune licence émise pour le moment. Utilisez « Émettre une licence » pour créer la première.</p>'
+      : watch.length
+        ? watch.slice(0, 6).map(({ x, kind }) => `<div class="watch-row"><div><strong>${esc(x.name || '—')}</strong><span class="mini">${esc(x.lid || '')} · ${esc(x.plan || '')}${x.expiresAt ? ' · ' + frDate(x.expiresAt) : ''}</span></div><span class="badge ${kind[0]}">${esc(kind[1])}</span></div>`).join('')
+          + (watch.length > 6 ? `<p class="mini mt10">… et ${watch.length - 6} autre(s) à vérifier dans l'onglet Émission.</p>` : '')
+        : '<p class="mini">Rien à signaler : aucune licence expirée, révoquée ou expirant dans les 30 jours.</p>';
+
+  const plans = (S.stats && S.stats.perPlan) || {};
+  const total = Math.max(1, (S.stats && S.stats.clients) || 0);
+  $('#plan-bars').innerHTML = !(S.stats && S.stats.clients)
+    ? '<p class="mini">Aucun client enregistré : la répartition s\'affichera ici.</p>'
+    : ['Standard', 'Pro', 'Business', 'Entreprise'].map((p) => {
+      const n = plans[p] || 0;
+      return `<div><div class="plan-row"><span>${p}</span><b>${n}</b></div><div class="bar"><span data-w="${((n / total) * 100).toFixed(1)}"></span></div></div>`;
+    }).join('');
   // La CSP interdit l'attribut style dans le HTML genere : la largeur est appliquee via le DOM.
   $('#plan-bars').querySelectorAll('.bar > span').forEach((el) => { el.style.width = el.dataset.w + '%'; });
-
-  $('#dash-lic').innerHTML = `<div class="kv">
-    <b>Référence</b><span class="mono">${esc(l.lid || '—')}</span>
-    <b>Client</b><span>${esc((l.customer || {}).name || '—')}</span>
-    <b>Machines</b><span>${l.boundCount || 0} / ${l.slots || 0} attachées</span>
-    <b>Expiration</b><span>${esc(l.expires || '—')}</span>
-    <b>Contrôle</b><span>Local · à chaque démarrage et toutes les 6 h</span>
-  </div>`;
 }
 
 function table(headers, rows) {
@@ -243,67 +309,129 @@ function table(headers, rows) {
 
 /* ---------- clients ---------- */
 
+function clientFilterMatch(c, q) {
+  const t = normText(q).trim();
+  if (!t) return true;
+  if (clientMatches(c, t)) return true;
+  const hay = [c.name, c.city, c.plan, c.note, c.status === 'suspendu' ? 'suspendu' : 'actif', c.phone].join(' ');
+  return normText(hay).includes(t);
+}
+
 function renderClients() {
-  const rows = S.clients.map((c) => {
+  const q = S.clientQuery;
+  const list = S.clients.filter((c) => clientFilterMatch(c, q));
+  const rows = list.map((c) => {
     const devs = S.devices.filter((d) => d.client_id === c.id);
+    const blocked = devs.filter((d) => d.status === 'bloque').length;
+    const devCell = devs.length
+      ? `<button class="link" data-devices="${c.id}" title="Voir ces machines dans l'onglet Appareils">${devs.length} machine${devs.length > 1 ? 's' : ''}${blocked ? ' · ' + blocked + ' bloquée' + (blocked > 1 ? 's' : '') : ''}</button>`
+      : '<span class="mini">aucune</span>';
     return [
-      `<b>${esc(c.name)}</b>${c.city ? `<div class="mini">${esc(c.city)}</div>` : ''}`,
+      `<b>${esc(c.name)}</b>${c.city ? `<div class="mini">${esc(c.city)}</div>` : ''}${c.note ? `<div class="note-line" title="${esc(c.note)}">${esc(c.note)}</div>` : ''}`,
       `<span class="mono">${esc(c.phone || '—')}</span>`,
       `<span class="badge gold">${esc(c.plan)}</span>`,
-      devs.length ? `${devs.length} <span class="mini">(${devs.filter((d) => d.status === 'bloque').length} bloquée(s))</span>` : '<span class="mini">aucune</span>',
+      devCell,
       c.status === 'actif' ? '<span class="badge ok">actif</span>' : '<span class="badge bad">suspendu</span>',
       `<button class="link" data-edit="${c.id}">Modifier</button>
+       <button class="link" data-toggle="${c.id}">${c.status === 'actif' ? 'Suspendre' : 'Réactiver'}</button>
        <button class="link del" data-del="${c.id}">Supprimer</button>`
     ];
   });
   const t = $('#clients-table');
   t.innerHTML = table(['Client', 'Téléphone', 'Formule', 'Machines', 'Statut', 'Actions'], rows);
-  $('#clients-empty').classList.toggle('hidden', rows.length > 0);
+  $('#clients-count').textContent = S.clients.length
+    ? (q.trim() ? list.length + ' client(s) trouvé(s) sur ' + S.clients.length : S.clients.length + ' client(s) enregistré(s)')
+    : '';
+  const empty = $('#clients-empty');
+  if (!list.length) {
+    empty.innerHTML = S.clients.length
+      ? `<strong>Aucun client ne correspond à « ${esc(q.trim())} »</strong><span>Modifiez ou videz la recherche pour retrouver vos fiches.</span>`
+      : '<strong>Aucun client pour le moment</strong><span>Cliquez sur « Nouveau client » pour enregistrer votre première fiche.</span>';
+  }
+  empty.classList.toggle('hidden', list.length > 0);
   t.querySelectorAll('[data-edit]').forEach((b) => (b.onclick = () => openClientForm(Number(b.dataset.edit))));
   t.querySelectorAll('[data-del]').forEach((b) => (b.onclick = () => removeClient(Number(b.dataset.del))));
+  t.querySelectorAll('[data-toggle]').forEach((b) => (b.onclick = () => toggleClientStatus(Number(b.dataset.toggle))));
+  t.querySelectorAll('[data-devices]').forEach((b) => (b.onclick = () => {
+    showView('devices');
+    pickDeviceClient(Number(b.dataset.devices));
+  }));
 }
 
 function openClientForm(id) {
   const c = id ? S.clients.find((x) => x.id === id) : null;
   S.editing = c ? c.id : null;
   $('#client-form').classList.remove('hidden');
+  $('#client-form-title').textContent = c ? 'Modifier la fiche client' : 'Nouveau client';
   $('#c-name').value = c ? c.name : '';
   $('#c-phone').value = c ? c.phone : '';
   $('#c-city').value = c ? c.city : '';
   $('#c-plan').value = c ? c.plan : 'Standard';
   $('#c-status').value = c ? c.status : 'actif';
   $('#c-note').value = c ? c.note : '';
+  $('#client-form').scrollIntoView({ block: 'nearest' });
   $('#c-name').focus();
 }
 
+function closeClientForm() {
+  S.editing = null;
+  $('#client-form').classList.add('hidden');
+}
+
 async function saveClient() {
+  const name = $('#c-name').value.trim();
+  if (!name) { toast('Le nom du client est obligatoire', 'bad'); $('#c-name').focus(); return; }
   try {
     const payload = {
       id: S.editing,
-      name: $('#c-name').value, phone: $('#c-phone').value, city: $('#c-city').value,
+      name, phone: $('#c-phone').value, city: $('#c-city').value,
       plan: $('#c-plan').value, status: $('#c-status').value, note: $('#c-note').value
     };
+    const wasEditing = Boolean(S.editing);
     const saved = await window.sass.store.saveClient(payload);
-    if (S.editing) S.clients = S.clients.map((c) => (c.id === saved.id ? saved : c));
+    if (wasEditing) S.clients = S.clients.map((c) => (c.id === saved.id ? saved : c));
     else S.clients.unshift(saved);
-    $('#client-form').classList.add('hidden');
-    toast('Fiche enregistrée');
+    closeClientForm();
+    toast(wasEditing ? 'Fiche mise à jour' : 'Client ajouté');
     S.stats = (await window.sass.store.stats()).stats;
     renderClients();
     renderDash();
   } catch (e) { toast(e.message, 'bad'); }
 }
 
+async function toggleClientStatus(id) {
+  const c = S.clients.find((x) => x.id === id);
+  if (!c) return;
+  const next = c.status === 'actif' ? 'suspendu' : 'actif';
+  if (next === 'suspendu' && !confirm('Suspendre le client « ' + c.name + ' » ?\nLa fiche reste enregistrée, vous pourrez le réactiver à tout moment.')) return;
+  try {
+    const saved = await window.sass.store.saveClient({ ...c, status: next });
+    S.clients = S.clients.map((x) => (x.id === saved.id ? saved : x));
+    if (S.editing === id) $('#c-status').value = next;
+    toast(next === 'actif' ? 'Client réactivé' : 'Client suspendu');
+    renderClients();
+    S.stats = (await window.sass.store.stats()).stats;
+    renderDash();
+  } catch (e) { toast(e.message, 'bad'); }
+}
+
 async function removeClient(id) {
   const c = S.clients.find((x) => x.id === id);
-  if (!confirm('Supprimer la fiche « ' + c.name + ' » et ses appareils ?')) return;
-  await window.sass.store.deleteClient(id);
+  if (!c) return;
+  if (!confirm('Supprimer définitivement la fiche « ' + c.name + ' » et ses machines ?\nCette action est irréversible.')) return;
+  try {
+    await window.sass.store.deleteClient(id);
+  } catch (e) { toast(e.message, 'bad'); return; }
   S.clients = S.clients.filter((x) => x.id !== id);
   S.devices = S.devices.filter((d) => d.client_id !== id);
+  if (S.editing === id) closeClientForm();
   if (S.deviceClient === id) { S.deviceClient = null; $('#device-filter').value = ''; syncDeviceClear(); }
   if (S.expandedClient === id) S.expandedClient = null;
   toast('Client supprimé');
+  S.stats = (await window.sass.store.stats()).stats;
+  S.logs = await window.sass.store.logs(80);
   renderClients();
+  renderDash();
 }
 
 /* ---------- devices ---------- */
@@ -733,9 +861,31 @@ async function renderKeygen() {
     S.clients = await window.sass.store.clients('');
     S.devices = await window.sass.store.devices('');
     S.keygen.list = await window.sass.keygen.list();
+    try {
+      const rs = await window.sass.relay.state();
+      S.keygen.revokes = rs.configured ? (rs.revokes || []) : [];
+    } catch { /* relais injoignable : les ordres restent « à envoyer » */ }
     paintKgClients();
     paintKeygenTable();
   }
+}
+
+function revokeStateLines(l) {
+  const orders = l.revokes || [];
+  if (!orders.length) return '';
+  const relay = S.keygen.revokes || [];
+  return orders.map((o) => {
+    const row = relay.find((r) => r.id === o.id);
+    let txt;
+    if (!row) txt = 'Révocation à envoyer';
+    else if (o.machine === '*') {
+      const codes = Object.keys(row.ackedBy || {});
+      txt = codes.length ? 'Révocation diffusée — confirmée par ' + codes.join(', ') : 'Révocation en attente de confirmation';
+    } else {
+      txt = row.ackedAt ? 'Révoquée sur le poste' : 'Révocation en attente';
+    }
+    return `<div class="mini"><span class="mono">${esc(o.machine)}</span> — ${esc(txt)}</div>`;
+  }).join('');
 }
 
 function kgClient() {
@@ -833,8 +983,28 @@ function licenceClientDevices(l) {
   return byName ? S.devices.filter((d) => d.client_id === byName.id) : [];
 }
 
+function licenceMatches(l, q) {
+  const t = normText(q).trim();
+  if (!t) return true;
+  const digits = t.replace(/\D+/g, '');
+  const phone = String(l.phone || '').replace(/\D+/g, '');
+  const hay = normText([
+    l.lid, l.name, l.plan, l.issued, l.expires, l.note,
+    (l.machines || []).join(' '),
+    ...(l.revokes || []).map((o) => o.machine),
+    l.revoked ? 'revoquee' : (l.trial ? 'evaluation' : 'active')
+  ].join(' '));
+  return hay.includes(t) || (digits.length >= 2 && phone.includes(digits));
+}
+
 function paintKeygenTable() {
-  const rows = S.keygen.list.map((l) => {
+  const all = S.keygen.list || [];
+  const searching = Boolean(normText(S.keygen.query).trim());
+  const filtered = all.filter((l) => licenceMatches(l, S.keygen.query));
+  const view = pagerSlice(filtered, S.keygen.page);
+  S.keygen.page = view.page;
+
+  const rows = view.items.map((l) => {
     const devs = licenceClientDevices(l);
     const licensed = devs.filter((d) => (l.machines || []).some((m) => String(m).toUpperCase() === String(d.code).toUpperCase())).length;
     const machinesCell = `${l.used}/${l.slots}`
@@ -844,19 +1014,36 @@ function paintKeygenTable() {
       `<span class="badge gold">${esc(l.plan)}</span>`,
       machinesCell,
       esc(l.expires),
-      l.revoked ? '<span class="badge bad">révoquée</span>' : l.trial ? '<span class="badge gold">évaluation</span>' : '<span class="badge ok">active</span>',
+      l.revoked
+        ? '<span class="badge bad">révoquée</span>' + revokeStateLines(l)
+        : l.trial ? '<span class="badge gold">évaluation</span>' : '<span class="badge ok">active</span>',
       `<button class="link" data-copykey="${esc(l.lid)}">Copier clé</button>
-     <button class="link del" data-revoke="${esc(l.lid)}">Révoquer</button>
+     ${l.revoked
+    ? ((l.revokes || []).length ? `<button class="link" data-revoke="${esc(l.lid)}" data-resend="1">Renvoyer l'ordre</button>` : '')
+    : `<button class="link del" data-revoke="${esc(l.lid)}">Révoquer</button>`}
      <button class="link del" data-del="${esc(l.lid)}" title="Supprimer de la liste">✕</button>`
     ];
   });
   $('#kg-table').innerHTML = table(['Client', 'Formule', 'Machines', 'Expiration', 'Statut', 'Actions'], rows);
-  $('#kg-empty').classList.toggle('hidden', rows.length > 0);
+  $('#kg-count').textContent = searching
+    ? filtered.length + ' sur ' + all.length + ' licence' + (all.length > 1 ? 's' : '')
+    : all.length + ' licence' + (all.length > 1 ? 's' : '');
+  const empty = $('#kg-empty');
+  empty.classList.toggle('hidden', rows.length > 0);
+  if (!rows.length) {
+    empty.innerHTML = searching
+      ? '<strong>Aucune licence ne correspond</strong><span>Modifiez ou videz le champ de recherche.</span>'
+      : '<strong>Aucune licence émise</strong><span>Créez une licence ci-dessus pour commencer.</span>';
+  }
+  $('#kg-pager').classList.toggle('hidden', view.pages <= 1);
+  $('#kg-page-info').textContent = 'Page ' + view.page + ' / ' + view.pages;
+  $('#kg-prev').disabled = view.page <= 1;
+  $('#kg-next').disabled = view.page >= view.pages;
   $('#kg-table').querySelectorAll('[data-copykey]').forEach((b) => (b.onclick = () => {
     const l = S.keygen.list.find((x) => x.lid === b.dataset.copykey);
     if (l && l.lastKey) copy(l.lastKey); else toast('Aucune clé enregistrée pour cette licence', 'bad');
   }));
-  $('#kg-table').querySelectorAll('[data-revoke]').forEach((b) => (b.onclick = () => revokeKey(b.dataset.revoke)));
+  $('#kg-table').querySelectorAll('[data-revoke]').forEach((b) => (b.onclick = () => revokeKey(b.dataset.revoke, b.dataset.resend === '1')));
   $('#kg-table').querySelectorAll('[data-del]').forEach((b) => (b.onclick = () => deleteKey(b.dataset.del)));
 }
 
@@ -893,6 +1080,10 @@ async function createKey() {
       + 'Machine <span class="mono">' + esc(code) + '</span>. Expire : ' + esc(res.licence.expires) + '.');
     toast('Clé émise pour ' + code);
     S.keygen.list = await window.sass.keygen.list();
+    // Les nouvelles licences sont ajoutees en fin de registre : on vide le filtre et on va sur la derniere page.
+    S.keygen.query = '';
+    $('#kg-filter').value = '';
+    S.keygen.page = Math.max(1, Math.ceil(S.keygen.list.length / PAGE_SIZE));
     paintKeygenTable();
     $('#kg-machine').value = '';
     paintKgMachines();
@@ -914,29 +1105,300 @@ async function deleteKey(lid) {
   } catch (e) { toast(e.message, 'bad'); }
 }
 
-async function revokeKey(lid) {
-  if (!confirm('Révoquer la licence ' + lid + ' ?\n\nElle ne pourra plus être ré-émise ni rattachée à une machine.')) return;
+async function revokeKey(lid, resend = false) {
+  if (!resend && !confirm('Révoquer la licence ' + lid + ' ?\n\nDéfinitif : chaque poste lié sera renvoyé à l\'écran d\'activation dès son prochain contact avec le relais. Les données du client sont conservées. Pour réactiver, il faudra créer une nouvelle licence.')) return;
   try {
     const res = await window.sass.keygen.revoke(lid);
-    toast(res.note || 'Licence révoquée');
+    if (res.relayError) {
+      toast('Révocation enregistrée — ordres à renvoyer : ' + res.relayError, 'bad');
+    } else if (res.total) {
+      toast((res.note || 'Licence révoquée') + ' — ' + res.sent + ' ordre(s) de révocation déposé(s) sur le relais.');
+    } else {
+      toast((res.note || 'Licence révoquée') + ' — aucune machine liée : aucun ordre à envoyer.');
+    }
     S.keygen.list = await window.sass.keygen.list();
+    try {
+      const rs = await window.sass.relay.state();
+      if (rs.configured) S.keygen.revokes = rs.revokes || [];
+    } catch { /* relais injoignable : statut « à envoyer » conservé */ }
     paintKeygenTable();
     paintKgMachines();
   } catch (e) { toast(e.message, 'bad'); }
 }
 
+/* ---------- relais (activation à distance) ---------- */
+
+const RELAY_POLL_MS = 3000;
+const RELAY_FRESH_MS = 15000;
+
+function relayLicenceFor(code) {
+  const now = Date.now();
+  const up = String(code || '').toUpperCase();
+  return (S.keygen.list || []).find((l) => !l.revoked
+    && !(l.expiresAt && Number(l.expiresAt) <= now)
+    && (l.machines || []).some((m) => String(m).toUpperCase() === up)) || null;
+}
+
+function relayLive(p) {
+  return p.interval === 5 && typeof p.ageMs === 'number' && p.ageMs >= 0 && p.ageMs < RELAY_FRESH_MS;
+}
+
+// Temoin vert : < 15 s en mode 5 s, < 150 s en mode 60 s. « Activer » reste reserve au mode 5 s.
+function relayFresh(p) {
+  if (typeof p.ageMs !== 'number' || p.ageMs < 0) return false;
+  if (p.interval === 5) return p.ageMs < 15000;
+  if (p.interval === 60) return p.ageMs < 150000;
+  return false;
+}
+
+function relayAge(ts) {
+  const d = Math.max(0, Date.now() - Number(ts || 0));
+  return d < 60000 ? Math.round(d / 1000) + ' s' : Math.round(d / 60000) + ' min';
+}
+
+function relayTableFocused() {
+  const el = document.activeElement;
+  return Boolean(el && el.closest && el.closest('#view-relay table'));
+}
+
+function relayVisibility() {
+  if (S.view === 'relay' && document.visibilityState === 'visible') refreshRelay();
+}
+
+function startRelayPoll() {
+  stopRelayPoll();
+  S.relay.timer = setInterval(() => {
+    if (S.view === 'relay' && document.visibilityState === 'visible') refreshRelay();
+  }, RELAY_POLL_MS);
+  document.addEventListener('visibilitychange', relayVisibility);
+}
+
+function stopRelayPoll() {
+  if (S.relay.timer) { clearInterval(S.relay.timer); S.relay.timer = null; }
+  document.removeEventListener('visibilitychange', relayVisibility);
+}
+
+async function refreshRelay(force) {
+  const R = S.relay;
+  if (R.busy) return;
+  if (force) {
+    const el = document.activeElement;
+    if (el && el.blur && el.closest && el.closest('#view-relay table')) el.blur();
+  }
+  R.busy = true;
+  try {
+    const res = await window.sass.relay.state();
+    R.configured = Boolean(res.configured);
+    R.url = res.url || '';
+    R.posts = res.posts || [];
+    R.unknown = res.unknown || [];
+    R.error = '';
+    R.lastOk = Date.now();
+  } catch (e) {
+    R.error = e.message || 'Relais injoignable.';
+  } finally {
+    R.busy = false;
+  }
+  if (S.view === 'relay') renderRelay();
+}
+
+function renderRelay() {
+  const R = S.relay;
+  $('#relay-sub').textContent = R.configured
+    ? 'Relais : ' + R.url + (R.lastOk ? ' · actualisé à ' + new Date(R.lastOk).toLocaleTimeString('fr-FR') : '')
+    : 'Relais non configuré — déposez vendor/relais.json (url + token admin) sur ce PC du fabricant.';
+  $('#relay-alert').innerHTML = R.error
+    ? `<div class="alert bad">${esc(R.error)}</div>`
+    : (!R.configured ? '<div class="alert warn">Sans relais, l\'activation à distance est indisponible : les clés restent activables à la main.</div>' : '');
+  if (relayTableFocused()) return;
+
+  const q = normText(R.query).trim();
+  const unknownAll = R.unknown || [];
+  const unknownFiltered = unknownAll.filter((u) => relayEntryMatches(u, q));
+  const unk = pagerSlice(unknownFiltered, R.pageUnknown);
+  R.pageUnknown = unk.page;
+  const unknownRows = unk.items.map((u) => {
+    const pick = Number(R.picks[u.code]) || '';
+    const opts = S.clients.map((c) => `<option value="${c.id}"${Number(pick) === c.id ? ' selected' : ''}>${esc(c.name)}${c.phone ? ' — ' + esc(c.phone) : ''}</option>`).join('');
+    const action = S.clients.length
+      ? `<div class="relay-actions"><select class="relay-client-pick" data-code="${esc(u.code)}"><option value="">— Choisir un client —</option>${opts}</select>`
+        + `<button class="primary" data-relay-attach="${esc(u.code)}">Rattacher</button></div>`
+      : '<span class="mini">Créez d\'abord un client dans l\'onglet Clients.</span>';
+    return [
+      `<span class="mono">${esc(u.code)}</span>`,
+      esc(u.app || '—') + (u.version ? ' <span class="mini">v' + esc(u.version) + '</span>' : ''),
+      esc(u.platform || '—'),
+      u.interval === 5 ? '<span class="badge gold">Direct 5 s</span>' : '<span class="badge neutral">Standard 60 s</span>',
+      relayAge(u.last_seen),
+      action
+    ];
+  });
+  $('#relay-unknown').innerHTML = table(['Code machine', 'Application', 'Système', 'Cadence', 'Vu', 'Rattacher à un client'], unknownRows);
+  const unkEmpty = $('#relay-unknown-empty');
+  unkEmpty.classList.toggle('hidden', unknownRows.length > 0);
+  if (!unknownRows.length) {
+    unkEmpty.innerHTML = (q && unknownAll.length)
+      ? '<strong>Aucun poste ne correspond</strong><span>Modifiez ou videz le champ de recherche.</span>'
+      : '<strong>Aucun nouveau poste</strong><span>Un poste inconnu apparaît ici dès sa première présence au relais.</span>';
+  }
+  $('#relay-unknown-pager').classList.toggle('hidden', unk.pages <= 1);
+  $('#relay-unknown-page').textContent = 'Page ' + unk.page + ' / ' + unk.pages;
+  $('#relay-unknown-prev').disabled = unk.page <= 1;
+  $('#relay-unknown-next').disabled = unk.page >= unk.pages;
+  $('#relay-unknown').querySelectorAll('.relay-client-pick').forEach((s) => {
+    s.onchange = () => { S.relay.picks[s.dataset.code] = Number(s.value) || ''; };
+  });
+  $('#relay-unknown').querySelectorAll('[data-relay-attach]').forEach((b) => {
+    b.onclick = () => relayAttach(b.dataset.relayAttach);
+  });
+
+  const postsAll = R.posts || [];
+  const postsFiltered = postsAll.filter((p) => relayPostMatches(p, q));
+  const postView = pagerSlice(postsFiltered, R.pagePosts);
+  R.pagePosts = postView.page;
+  const postRows = postView.items.map((p) => {
+    const lic = relayLicenceFor(p.code);
+    const live = relayLive(p);
+    const fresh = relayFresh(p);
+    const offline = typeof p.ageMs !== 'number';
+    const mode = offline
+      ? '<span class="badge neutral">Hors ligne</span>'
+      : p.interval === 5 ? '<span class="badge gold">Direct 5 s</span>' : '<span class="badge neutral">Standard 60 s</span>';
+    const secs = offline ? '' : Math.max(0, Math.round(p.ageMs / 1000)) + ' s';
+    const pres = offline ? '—' : (fresh
+      ? `<span class="badge ok">vu</span> <span class="mini">${secs}</span>`
+      : `<span class="badge neutral">vu</span> <span class="mini">${secs}</span>`);
+    const delivery = p.pending ? '<span class="badge gold">clé en attente</span>' : '—';
+    const ack = p.ack
+      ? `<span class="badge ${p.ack.ok ? 'ok' : 'bad'}">${p.ack.ok ? 'acceptée' : 'refusée'}</span> <span class="mini">${esc(p.ack.message || '')}</span>`
+      : '—';
+    let why = '';
+    if (offline) why = 'Poste hors ligne.';
+    else if (!live) why = p.interval === 60
+      ? 'Mode standard (60 s) : demandez au client d\'ouvrir « Être assisté » pour l\'activation à distance.'
+      : 'Présence trop ancienne : actualisez, ou demandez au client d\'ouvrir « Être assisté ».';
+    else if (!lic) why = 'Aucune licence active pour ce code — émettez-la dans Émission.';
+    const sendTitle = why || ('Envoyer ' + lic.lid + ' (' + lic.name + ') au poste');
+    const send = `<button class="primary" data-relay-send="${esc(p.code)}"${why ? ' disabled' : ''} title="${esc(sendTitle)}">Activer</button>`;
+    const reset = `<button class="ghost" data-relay-reset="${esc(p.code)}" title="Effacer le secret d'installation enregistré côté relais">Réinitialiser le secret</button>`;
+    return [
+      `<span class="mono">${esc(p.code)}</span>`,
+      p.app ? esc(p.app) + (p.version ? ' <span class="mini">v' + esc(p.version) + '</span>' : '') : '<span class="mini">—</span>',
+      esc(p.platform || '—'),
+      mode,
+      pres,
+      delivery,
+      ack,
+      `<div class="relay-actions">${send}${reset}</div>`
+    ];
+  });
+  $('#relay-posts').innerHTML = table(['Code machine', 'Application', 'Système', 'Mode', 'Présence', 'Livraison', 'Accusé du poste', 'Actions'], postRows);
+  const postsEmpty = $('#relay-posts-empty');
+  postsEmpty.classList.toggle('hidden', postRows.length > 0);
+  if (!postRows.length) {
+    postsEmpty.innerHTML = (q && postsAll.length)
+      ? '<strong>Aucun poste ne correspond</strong><span>Modifiez ou videz le champ de recherche.</span>'
+      : '<strong>Aucun poste enregistré</strong><span>Les clients apparaissent ici dès qu\'ils ouvrent l\'application sous licence.</span>';
+  }
+  $('#relay-posts-pager').classList.toggle('hidden', postView.pages <= 1);
+  $('#relay-posts-page').textContent = 'Page ' + postView.page + ' / ' + postView.pages;
+  $('#relay-posts-prev').disabled = postView.page <= 1;
+  $('#relay-posts-next').disabled = postView.page >= postView.pages;
+  $('#relay-posts').querySelectorAll('[data-relay-send]').forEach((b) => {
+    b.onclick = () => relaySend(b.dataset.relaySend);
+  });
+  $('#relay-posts').querySelectorAll('[data-relay-reset]').forEach((b) => {
+    b.onclick = () => relayReset(b.dataset.relayReset);
+  });
+}
+
+function relayEntryMatches(u, q) {
+  if (!q) return true;
+  const cadence = u.interval === 5 ? 'direct 5 s' : 'standard 60 s';
+  return normText([u.code, u.app, u.version, u.platform, cadence].join(' ')).includes(q);
+}
+
+function relayPostMatches(p, q) {
+  if (!q) return true;
+  const mode = p.interval === 5 ? 'direct 5 s' : 'standard 60 s';
+  return normText([p.code, p.app, p.version, p.platform, mode, p.ack && p.ack.message].join(' ')).includes(q);
+}
+
+async function relayAttach(code) {
+  const sel = Array.from(document.querySelectorAll('#relay-unknown .relay-client-pick')).find((s) => s.dataset.code === code);
+  const clientId = sel ? Number(sel.value) : 0;
+  if (!clientId) return toast('Choisissez un client à rattacher.', 'bad');
+  const c = S.clients.find((x) => x.id === clientId);
+  if (!confirm('Rattacher le poste ' + code + ' à ' + (c ? c.name : 'ce client') + ' ?')) return;
+  try {
+    await window.sass.relay.attach({ code, clientId });
+    delete S.relay.picks[code];
+    S.devices = await window.sass.store.devices('');
+    S.logs = await window.sass.store.logs(80);
+    toast('Poste ' + code + ' rattaché' + (c ? ' à ' + c.name : ''));
+    await refreshRelay(true);
+  } catch (e) { toast(e.message, 'bad'); }
+}
+
+async function relaySend(code) {
+  const lic = relayLicenceFor(code);
+  if (!lic) return toast('Aucune licence active pour ce code — émettez-la dans Émission.', 'bad');
+  if (!confirm('Envoyer la licence ' + lic.lid + ' (' + lic.name + ') au poste ' + code + ' ?\n\nLe poste la recevra à son prochain battement (≤ 5 s) et l\'activera automatiquement.')) return;
+  try {
+    await window.sass.relay.send({ code });
+    toast('Licence envoyée au poste ' + code + ' — accusé en attente');
+    await refreshRelay(true);
+  } catch (e) { toast(e.message, 'bad'); }
+}
+
+async function relayReset(code) {
+  if (!confirm('Effacer le secret d\'installation du poste ' + code + ' côté relais ?\n\nLe poste se réenregistrera à sa prochaine présence.')) return;
+  try {
+    await window.sass.relay.reset(code);
+    delete S.relay.picks[code];
+    toast('Secret du poste ' + code + ' réinitialisé');
+    await refreshRelay(true);
+  } catch (e) { toast(e.message, 'bad'); }
+}
+
 /* ---------- journal ---------- */
 
+function fillLogTypes() {
+  const sel = $('#log-type');
+  if (sel.options.length > 1) return;
+  Object.keys(LOG_LABELS).forEach((k) => {
+    const o = document.createElement('option');
+    o.value = k;
+    o.textContent = LOG_LABELS[k][0];
+    sel.appendChild(o);
+  });
+}
+
+async function refreshLogView() {
+  fillLogTypes();
+  S.logs = await window.sass.store.logs(Number($('#log-limit').value) || 80);
+  renderLog();
+}
+
 function renderLog() {
-  const rows = S.logs.map((r) => [
+  const q = normText(S.logQuery).trim();
+  const list = S.logs.filter((r) => {
+    if (S.logType && r.result !== S.logType) return false;
+    if (!q) return true;
+    return normText([r.result, logLabel(r.result).label, r.code, r.client_name, r.reason].join(' ')).includes(q);
+  });
+  const rows = list.map((r) => [
     `<span class="mono">${dt(r.ts)}</span>`,
-    `<span class="badge ${r.result === 'acces' || r.result === 'demarrage' ? 'ok' : r.result === 'bloque' ? 'bad' : 'neutral'}">${esc(r.result)}</span>`,
-    `<span class="mono">${esc(r.code || '')}</span>`,
-    esc(r.client_name || ''),
+    logBadge(r.result),
+    esc(r.client_name || '—'),
+    r.code ? `<span class="mono">${esc(r.code)}</span>` : '—',
     esc(r.reason || '')
   ]);
-  $('#log-table').innerHTML = table(['Horodatage', 'Type', 'Machine', 'Client', 'Détail'], rows)
-    || '<tbody><tr><td class="mini">Journal vide</td></tr></tbody>';
+  $('#log-table').innerHTML = table(['Horodatage', 'Événement', 'Client', 'Code machine', 'Détail'], rows)
+    || `<tbody><tr><td class="mini">${S.logs.length ? 'Aucun événement ne correspond au filtre.' : 'Journal vide : aucun événement enregistré pour le moment.'}</td></tr></tbody>`;
+  $('#log-count').textContent = S.logs.length
+    ? (list.length === S.logs.length ? S.logs.length + ' événement(s) affiché(s)' : list.length + ' événement(s) affiché(s) sur ' + S.logs.length)
+    : '';
 }
 
 /* ---------- licence ---------- */
@@ -945,20 +1407,30 @@ function renderLicence() {
   const st = S.status;
   const l = st.licence || {};
   const c = l.customer || {};
-  $('#lic-details').innerHTML = `<h3>Licence ${esc(l.lid || '')}</h3>
+  const left = st.daysLeft;
+  const stateBadge = !st.valid
+    ? '<span class="badge bad">bloquée</span>'
+    : st.trial
+      ? `<span class="badge gold">évaluation${left !== null && left !== undefined ? ' · ' + left + ' j' : ''}</span>`
+      : (left !== null && left !== undefined && left <= 30)
+        ? `<span class="badge gold">expire dans ${left} j</span>`
+        : '<span class="badge ok">valide</span>';
+  const leftText = (left !== null && left !== undefined && !st.trial)
+    ? ` <span class="mini">(${left >= 0 ? 'dans ' + left + ' jour(s)' : 'dépassée'})</span>` : '';
+  $('#lic-details').innerHTML = `<div class="panel-head"><h3>Licence ${esc(l.lid || '')}</h3>${stateBadge}</div>
     <div class="kv">
-      <b>Bénéficiaire</b><span>${esc(c.name)}${c.phone ? ' · ' + esc(c.phone) : ''}</span>
-      <b>Formule</b><span>${esc(l.plan)} — ${l.slots} machine(s) autorisée(s)</span>
-      <b>Délivrée le</b><span>${esc(l.issued)}</span>
-      <b>Valable jusqu'au</b><span>${esc(l.expires)}</span>
+      <b>Bénéficiaire</b><span>${esc(c.name || '—')}${c.phone ? ' · ' + esc(c.phone) : ''}</span>
+      <b>Formule</b><span>${esc(l.plan || '—')} — ${l.slots || 0} machine(s) autorisée(s)</span>
+      <b>Machines liées</b><span>${l.boundCount || 0} sur ${l.slots || 0} autorisée(s)</span>
+      <b>Délivrée le</b><span>${esc(l.issued || '—')}</span>
+      <b>Expire le</b><span>${esc(l.expires || '—')}${leftText}</span>
       <b>Fonctionnalités</b><span>${(l.features || []).map((f) => `<span class="badge gold">${esc(f)}</span>`).join(' ') || '—'}</span>
+      <b>Clé fabricant</b><span class="mono">${esc(st.vendorKey)}</span>
       <b>Emplacement</b><span>${esc(S.info && S.info.portable ? 'Application portable (dossier copiable)' : 'Installation classique')}</span>
-      <b>Dossier de données</b><span class="mono tiny">${esc(st.dataDir)}</span>
-      <b>Signature fabricant</b><span class="mono">${esc(st.vendorKey)}</span>
     </div>`;
 
   $('#lic-bindings').innerHTML = table(
-    ['#', 'Code machine', 'Libellé', 'Attachée le', 'Ici ?'],
+    ['#', 'Code machine', 'Libellé', 'Attachée le', 'Statut'],
     (l.bindings || []).map((b, i) => [
       i + 1,
       `<span class="mono">${esc(b.machine)}</span>`,
@@ -966,23 +1438,53 @@ function renderLicence() {
       dt(b.at),
       b.machine === st.machineCode ? '<span class="badge ok">ce PC</span>' : b.machine === '*' ? '<span class="badge gold">toute machine</span>' : '<span class="badge neutral">autre</span>'
     ])
-  );
+  ) || '<tbody><tr><td class="mini">Aucune machine listée dans cette licence.</td></tr></tbody>';
 
-  const sec = [];
-  sec.push(['Clé Ed25519 vérifiée', '<span class="badge ok">oui</span>']);
-  sec.push(['Scellement lié au PC', '<span class="badge ok">oui</span>']);
-  if (st.degraded) sec.push(['Lecture matériel', '<span class="badge bad">dégradée</span>']);
-  $('#lic-security').innerHTML = `<div class="kv">` + sec.map(([k, v]) => `<b>${esc(k)}</b><span>${v}</span>`).join('') + '</div>'
+  const sec = [
+    ['Signature de la licence', '<span class="badge ok">Ed25519 vérifiée</span>'],
+    ['Scellement au PC', '<span class="badge ok">lié à ce matériel</span>'],
+    ['Lecture matériel', st.degraded ? '<span class="badge bad">dégradée</span>' : '<span class="badge ok">normale</span>'],
+    ['Contrôle', 'Au démarrage, toutes les 6 h et sur « Vérifier la licence »']
+  ];
+  $('#lic-security').innerHTML = '<div class="kv">' + sec.map(([k, v]) => `<b>${esc(k)}</b><span>${v}</span>`).join('') + '</div>'
     + `<p class="mini mt10">Code machine de ce poste : <b class="mono">${esc(st.machineCode)}</b></p>`;
-
-  $('#lic-bindings').innerHTML = $('#lic-bindings').innerHTML || '<tbody><tr><td class="mini">Aucune machine</td></tr></tbody>';
 }
 
 /* ---------- réglages ---------- */
 
 async function renderSettings() {
-  $('#s-company').value = (await window.sass.store.setting('company')) || (S.status.licence || {}).customer?.name || '';
-  $('#s-support').value = (await window.sass.store.setting('support')) || '';
+  const st = S.status;
+  const l = st.licence || {};
+  const info = S.info || {};
+  const mode = { dev: 'Développement (non installée)', installe: 'Installée sur ce PC', portable: 'Portable (dossier copiable)', test: 'Dossier de test' }[info.releaseName] || info.releaseName || '—';
+  $('#s-data-info').innerHTML = `
+    <b>Dossier de données</b><span class="mono tiny">${esc(st.dataDir || '—')}</span>
+    <b>Contenu</b><span>Clients, machines, journal et licence de la Console</span>
+    <b>Sortie réseau</b><span>Aucune, sauf vers le relais d'activation à distance s'il est configuré</span>`;
+  $('#s-about').innerHTML = `
+    <b>Version</b><span>${esc(info.version || '—')}</span>
+    <b>Exécution</b><span>${esc(mode)}</span>
+    <b>Licence</b><span>${esc(l.lid || '—')} · ${esc(l.plan || '—')}${l.customer && l.customer.name ? ' · ' + esc(l.customer.name) : ''}</span>
+    <b>Expiration</b><span>${esc(l.expires || '—')}</span>
+    <b>Code machine</b><span class="mono">${esc(st.machineCode || '—')}</span>
+    <b>Clé fabricant</b><span class="mono">${esc(st.vendorKey || '—')}</span>`;
+  await paintRelaySettings();
+}
+
+async function paintRelaySettings() {
+  try {
+    const rs = await window.sass.relay.status();
+    $('#s-relay-url').value = rs.url || '';
+    $('#s-relay-token').value = '';
+    $('#s-relay-token').placeholder = rs.hasToken
+      ? 'Jeton enregistré (laisser vide pour le conserver)'
+      : 'Coller ADMIN_TOKEN';
+    $('#s-relay-state').textContent = rs.configured
+      ? 'Configuré (' + (rs.source === 'reglages' ? 'réglages de cette Console' : 'fichier vendor/relais.json') + ') : ' + rs.url
+      : "Non configuré : renseignez l'URL et le jeton, ou déposez vendor/relais.json sur ce PC.";
+  } catch (e) {
+    $('#s-relay-state').textContent = 'État du relais indisponible : ' + e.message;
+  }
 }
 
 /* ---------- init ---------- */
@@ -1029,13 +1531,26 @@ document.addEventListener('DOMContentLoaded', () => {
 
   $('#btn-new-client').onclick = () => openClientForm(null);
   $('#btn-save-client').onclick = saveClient;
-  $('#btn-cancel-client').onclick = () => $('#client-form').classList.add('hidden');
-  $('#client-search').oninput = async (e) => {
-    S.clients = await window.sass.store.clients(e.target.value);
-    renderClients();
-  };
+  $('#btn-cancel-client').onclick = closeClientForm;
+  $('#client-form').addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { e.preventDefault(); closeClientForm(); }
+    if (e.key === 'Enter' && e.target.tagName !== 'TEXTAREA' && e.target.tagName !== 'BUTTON') { e.preventDefault(); saveClient(); }
+  });
+  $('#client-search').oninput = (e) => { S.clientQuery = e.target.value; renderClients(); };
   $('#btn-export-clients').onclick = () => exportCsv('clients');
   $('#btn-export-devices').onclick = () => exportCsv('devices');
+
+  $('#btn-dash-client').onclick = () => { showView('clients'); openClientForm(null); };
+  $('#btn-dash-issue').onclick = () => showView('keygen');
+  $('#btn-dash-devices').onclick = () => showView('devices');
+  $('#btn-dash-log').onclick = () => showView('log');
+  $('#btn-dash-refresh').onclick = async () => {
+    const ok = await refreshAll();
+    if (!ok) return;
+    paintChrome();
+    await renderDash();
+    toast('Tableau de bord actualisé');
+  };
 
   const devFilter = $('#device-filter');
   devFilter.oninput = () => { S.deviceClient = null; S.deviceQuery = devFilter.value; syncDeviceClear(); showDeviceResults(); renderDevices(); };
@@ -1063,35 +1578,96 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#d-code').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addPendingMachine(); } };
   $('#d-label').onkeydown = (e) => { if (e.key === 'Enter') { e.preventDefault(); addPendingMachine(); } };
 
-  $('#btn-refresh-log').onclick = async () => {
-    S.logs = await window.sass.store.logs(Number($('#log-limit').value));
-    renderLog();
+  $('#btn-relay-refresh').onclick = async () => {
+    $('#btn-relay-refresh').disabled = true;
+    await refreshRelay();
+    $('#btn-relay-refresh').disabled = false;
   };
-  $('#log-limit').onchange = $('#btn-refresh-log').onclick;
+  $('#relay-filter').oninput = (e) => {
+    S.relay.query = e.target.value;
+    S.relay.pageUnknown = 1;
+    S.relay.pagePosts = 1;
+    renderRelay();
+  };
+  $('#relay-unknown-prev').onclick = () => { S.relay.pageUnknown = Math.max(1, S.relay.pageUnknown - 1); renderRelay(); };
+  $('#relay-unknown-next').onclick = () => { S.relay.pageUnknown += 1; renderRelay(); };
+  $('#relay-posts-prev').onclick = () => { S.relay.pagePosts = Math.max(1, S.relay.pagePosts - 1); renderRelay(); };
+  $('#relay-posts-next').onclick = () => { S.relay.pagePosts += 1; renderRelay(); };
+
+  $('#btn-refresh-log').onclick = refreshLogView;
+  $('#log-limit').onchange = refreshLogView;
+  $('#log-search').oninput = (e) => { S.logQuery = e.target.value; renderLog(); };
+  $('#log-type').onchange = (e) => { S.logType = e.target.value; renderLog(); };
+  $('#btn-export-log').onclick = () => exportCsv('journal');
 
   $('#btn-copy-code').onclick = () => copy(S.status.machineCode);
   $('#btn-open-dir').onclick = () => window.sass.app.openDir();
   $('#btn-replace-key').onclick = () => {
-    const k = prompt('Collez la nouvelle clé SASSO1…');
-    if (k) doReplace(k);
+    $('#lic-replace').classList.remove('hidden');
+    $('#lic-replace-input').value = '';
+    $('#lic-replace-input').focus();
+  };
+  $('#btn-lic-cancel').onclick = () => {
+    $('#lic-replace').classList.add('hidden');
+    $('#lic-replace-input').value = '';
+  };
+  $('#btn-lic-apply').onclick = async () => {
+    const k = $('#lic-replace-input').value.trim();
+    if (!k) { toast('Collez la nouvelle clé SASSO1', 'bad'); $('#lic-replace-input').focus(); return; }
+    const ok = await doReplace(k);
+    if (ok) {
+      $('#lic-replace').classList.add('hidden');
+      $('#lic-replace-input').value = '';
+    }
   };
   $('#btn-deactivate').onclick = async () => {
-    if (!confirm('Retirer la licence de ce PC ? Il faudra une nouvelle clé pour le réutiliser.')) return;
+    if (!confirm('Retirer la licence de cette Console ?\nElle sera verrouillée jusqu\'à la saisie d\'une nouvelle clé.')) return;
     await window.sass.licence.deactivate();
     location.reload();
   };
 
-  $('#btn-save-settings').onclick = async () => {
-    await window.sass.store.setSetting('company', $('#s-company').value);
-    await window.sass.store.setSetting('support', $('#s-support').value);
-    toast('Réglages enregistrés');
+  $('#btn-save-relay').onclick = async () => {
+    try {
+      const rs = await window.sass.relay.configure({ url: $('#s-relay-url').value, token: $('#s-relay-token').value });
+      toast('Relais enregistré : ' + rs.url);
+      await paintRelaySettings();
+    } catch (e) { toast(e.message, 'bad'); }
+  };
+  $('#btn-test-relay').onclick = async () => {
+    const btn = $('#btn-test-relay');
+    btn.disabled = true;
+    try {
+      const res = await window.sass.relay.state();
+      if (!res.configured) toast('Relais non configuré', 'bad');
+      else toast('Relais joignable — ' + (res.posts || []).length + ' poste(s) enregistré(s)');
+      await paintRelaySettings();
+    } catch (e) { toast(e.message, 'bad'); }
+    btn.disabled = false;
+  };
+  $('#btn-clear-relay').onclick = async () => {
+    if (!confirm("Oublier l'URL et le jeton enregistrés dans les réglages ?\nvendor/relais.json redevient la configuration utilisée.")) return;
+    try {
+      const rs = await window.sass.relay.clearConfig();
+      toast(rs.configured ? 'Réglages effacés — vendor/relais.json utilisé' : 'Réglages effacés — relais non configuré');
+      await paintRelaySettings();
+    } catch (e) { toast(e.message, 'bad'); }
+  };
+
+  $('#btn-backup').onclick = async () => {
+    const btn = $('#btn-backup');
+    btn.disabled = true;
+    try {
+      const res = await window.sass.store.backup();
+      if (res && res.saved) toast('Sauvegarde enregistrée : ' + res.file);
+    } catch (e) { toast(e.message, 'bad'); }
+    btn.disabled = false;
   };
   $('#btn-reset').onclick = async () => {
-    if (!confirm('Effacer TOUS les clients et appareils de ce PC ? Cette action est définitive.')) return;
+    if (!confirm('Effacer définitivement tous les clients, leurs machines et le journal associé ?\nLa licence de cette Console et ses réglages sont conservés.')) return;
     for (const c of S.clients) await window.sass.store.deleteClient(c.id);
     S.clients = []; S.devices = []; S.logs = await window.sass.store.logs(80);
     S.stats = (await window.sass.store.stats()).stats;
-    toast('Données effacées');
+    toast('Clients et appareils effacés');
     showView('dash');
   };
 
@@ -1112,6 +1688,9 @@ document.addEventListener('DOMContentLoaded', () => {
   $('#btn-fac-open').onclick = () => window.sass.factory.openDist(S.factory.dist);
 
   /* emission */
+  $('#kg-filter').oninput = (e) => { S.keygen.query = e.target.value; S.keygen.page = 1; paintKeygenTable(); };
+  $('#kg-prev').onclick = () => { S.keygen.page = Math.max(1, S.keygen.page - 1); paintKeygenTable(); };
+  $('#kg-next').onclick = () => { S.keygen.page += 1; paintKeygenTable(); };
   const kgSearch = $('#kg-client-search');
   kgSearch.oninput = () => { S.keygen.clientId = null; showKgClientResults(); paintKgClientInfo(); paintKgMachines(); };
   kgSearch.onfocus = showKgClientResults;
@@ -1135,11 +1714,12 @@ document.addEventListener('DOMContentLoaded', () => {
 
 async function doReplace(key) {
   const res = await window.sass.licence.activate(key);
-  if (!res.ok) return toast(res.message, 'bad');
+  if (!res.ok) { toast(res.message, 'bad'); return false; }
   S.status = res.status;
   toast('Nouvelle licence appliquée');
   paintChrome();
   renderLicence();
+  return true;
 }
 
 async function exportCsv(kind) {

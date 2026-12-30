@@ -43,6 +43,7 @@
       <button class="tab active" data-view="dash"><i>▦</i>Tableau de bord</button>
       <button class="tab" data-view="clients"><i>▤</i>Clients</button>
       <button class="tab" data-view="devices"><i>▣</i>Appareils</button>
+      <button class="tab" data-view="relay"><i>⇄</i>Relais</button>
       <button class="tab" data-view="factory"><i>⚒</i>Usine</button>
       <button class="tab" data-view="keygen"><i>✍</i>Émission</button>
       <button class="tab" data-view="log"><i>≡</i>Journal</button>
@@ -70,16 +71,29 @@
 
     <div class="view" id="view-dash">
       <div class="cards" id="stat-cards"></div>
+      <div class="row-tools dash-actions">
+        <button class="primary" id="btn-dash-client">+ Nouveau client</button>
+        <button class="ghost" id="btn-dash-issue">Émettre une licence</button>
+        <button class="ghost" id="btn-dash-devices">Rattacher des machines</button>
+        <button class="ghost" id="btn-dash-refresh">Actualiser</button>
+      </div>
       <div class="grid-2">
         <div class="panel">
-          <h3>Derniers événements</h3>
+          <div class="panel-head">
+            <h3>Activité récente</h3>
+            <button class="link" id="btn-dash-log">Tout le journal →</button>
+          </div>
           <div class="table-wrap"><table id="dash-log"></table></div>
         </div>
-        <div class="panel">
-          <h3>Répartition par formule</h3>
-          <div id="plan-bars"></div>
-          <h3 class="mt18">Licence</h3>
-          <div id="dash-lic"></div>
+        <div>
+          <div class="panel">
+            <h3>Licences à surveiller</h3>
+            <div id="dash-watch"></div>
+          </div>
+          <div class="panel">
+            <h3>Répartition des clients par formule</h3>
+            <div id="plan-bars"></div>
+          </div>
         </div>
       </div>
     </div>
@@ -87,13 +101,14 @@
     <div class="view hidden" id="view-clients">
       <div class="panel">
         <div class="row-tools">
-          <input id="client-search" type="search" placeholder="Rechercher un nom, un téléphone, une ville…">
+          <input id="client-search" type="search" placeholder="Rechercher : nom, téléphone, ville, formule, note…">
           <button class="primary" id="btn-new-client">+ Nouveau client</button>
-          <button class="ghost" id="btn-export-clients">Export CSV</button>
+          <button class="ghost" id="btn-export-clients">Exporter en CSV</button>
         </div>
         <div id="client-form" class="form hidden">
+          <h3 id="client-form-title">Nouveau client</h3>
           <div class="form-grid">
-            <label>Nom *</label><input id="c-name" maxlength="80">
+            <label>Nom *</label><input id="c-name" maxlength="80" placeholder="Ex. Épicerie El Amel">
             <label>Téléphone</label><input id="c-phone" maxlength="30" placeholder="+213 …">
             <label>Ville</label><input id="c-city" maxlength="60">
             <label>Formule</label>
@@ -102,18 +117,16 @@
             </select>
             <label>Statut</label>
             <select id="c-status"><option value="actif">Actif</option><option value="suspendu">Suspendu</option></select>
-            <label>Note</label><textarea id="c-note" rows="2" maxlength="400"></textarea>
+            <label>Note interne</label><textarea id="c-note" rows="2" maxlength="400" placeholder="Mémorisation interne (non affichée au client)"></textarea>
           </div>
           <div class="form-actions">
             <button class="primary" id="btn-save-client">Enregistrer</button>
             <button class="ghost" id="btn-cancel-client">Annuler</button>
           </div>
         </div>
+        <div id="clients-count" class="mini mb8"></div>
         <div class="table-wrap"><table id="clients-table"></table></div>
-        <div id="clients-empty" class="empty hidden">
-          <strong>Aucun client pour le moment</strong>
-          <span>Cliquez sur « Nouveau client » pour enregistrer votre première fiche.</span>
-        </div>
+        <div id="clients-empty" class="empty hidden"></div>
       </div>
     </div>
 
@@ -173,6 +186,52 @@
         <div id="devices-empty" class="empty hidden">
           <strong>Aucun client à afficher</strong>
           <span>Enregistrez un client dans l'onglet Clients pour lui rattacher des machines.</span>
+        </div>
+      </div>
+    </div>
+
+    <div class="view hidden" id="view-relay">
+      <div class="panel">
+        <div class="row-tools">
+          <div>
+            <h3>Relais d'activation à distance</h3>
+            <p class="muted" id="relay-sub">—</p>
+          </div>
+          <button class="ghost" id="btn-relay-refresh">Actualiser</button>
+        </div>
+        <div id="relay-alert"></div>
+        <div class="row-tools mt10">
+          <input id="relay-filter" type="search" placeholder="Rechercher : code machine, application, système…">
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Nouveaux postes</h3>
+        <p class="muted">Applications qui se sont signalées au relais sans être encore rattachées à un client.</p>
+        <div class="table-wrap"><table id="relay-unknown"></table></div>
+        <div id="relay-unknown-empty" class="empty hidden">
+          <strong>Aucun nouveau poste</strong>
+          <span>Un poste inconnu apparaît ici dès sa première présence au relais.</span>
+        </div>
+        <div class="pager hidden" id="relay-unknown-pager">
+          <button class="ghost" id="relay-unknown-prev">‹ Précédent</button>
+          <span class="mini" id="relay-unknown-page"></span>
+          <button class="ghost" id="relay-unknown-next">Suivant ›</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <h3>Postes enregistrés</h3>
+        <p class="muted">Postes déjà présentés au relais. « Activer » n'est possible qu'en mode direct (écran d'activation ouvert ou session « Être assisté »).</p>
+        <div class="table-wrap"><table id="relay-posts"></table></div>
+        <div id="relay-posts-empty" class="empty hidden">
+          <strong>Aucun poste enregistré</strong>
+          <span>Les clients apparaissent ici dès qu'ils ouvrent l'application sous licence.</span>
+        </div>
+        <div class="pager hidden" id="relay-posts-pager">
+          <button class="ghost" id="relay-posts-prev">‹ Précédent</button>
+          <span class="mini" id="relay-posts-page"></span>
+          <button class="ghost" id="relay-posts-next">Suivant ›</button>
         </div>
       </div>
     </div>
@@ -256,23 +315,39 @@
         </div>
       </div>
       <div class="panel">
-        <h3>Licences émises</h3>
+        <div class="panel-head">
+          <h3>Licences émises</h3>
+          <span class="mini" id="kg-count"></span>
+        </div>
+        <div class="row-tools">
+          <input id="kg-filter" type="search" placeholder="Rechercher : client, téléphone, n° licence, machine, formule…">
+        </div>
         <div class="table-wrap"><table id="kg-table"></table></div>
         <div id="kg-empty" class="empty hidden"><strong>Aucune licence émise</strong><span>Créez une licence ci-dessus pour commencer.</span></div>
+        <div class="pager hidden" id="kg-pager">
+          <button class="ghost" id="kg-prev">‹ Précédent</button>
+          <span class="mini" id="kg-page-info"></span>
+          <button class="ghost" id="kg-next">Suivant ›</button>
+        </div>
       </div>
     </div>
 
     <div class="view hidden" id="view-log">
       <div class="panel">
         <div class="row-tools">
+          <input id="log-search" type="search" placeholder="Rechercher : client, code machine, détail…">
+          <select id="log-type"><option value="">Tous les événements</option></select>
           <select id="log-limit">
             <option value="80">80 dernières lignes</option>
             <option value="300">300 dernières lignes</option>
             <option value="1000">1000 dernières lignes</option>
           </select>
           <button class="ghost" id="btn-refresh-log">Actualiser</button>
+          <button class="ghost" id="btn-export-log">Exporter en CSV</button>
         </div>
+        <div id="log-count" class="mini mb8">—</div>
         <div class="table-wrap"><table id="log-table"></table></div>
+        <p class="mini mt10">Les 5 000 derniers événements sont conservés sur ce PC. Les dates affichées sont locales.</p>
       </div>
     </div>
 
@@ -280,36 +355,62 @@
       <div class="grid-2">
         <div class="panel" id="lic-details"></div>
         <div class="panel">
-          <h3>Machines attachées</h3>
+          <h3>Machines autorisées par cette licence</h3>
           <div class="table-wrap"><table id="lic-bindings"></table></div>
-          <h3 class="mt18">Sécurité</h3>
+          <h3 class="mt18">Sécurité du poste</h3>
           <div id="lic-security"></div>
         </div>
       </div>
-      <div class="panel actions-panel">
-        <button class="ghost" id="btn-copy-code">Copier le code machine</button>
-        <button class="ghost" id="btn-open-dir">Ouvrir le dossier de données</button>
-        <button class="ghost" id="btn-replace-key">Saisir une nouvelle clé</button>
-        <button class="danger" id="btn-deactivate">Désactiver cette machine</button>
+      <div class="panel">
+        <h3>Actions sur la licence de cette Console</h3>
+        <div class="actions-panel" id="lic-actions">
+          <button class="ghost" id="btn-copy-code">Copier le code machine</button>
+          <button class="ghost" id="btn-replace-key">Saisir une nouvelle clé</button>
+          <button class="danger" id="btn-deactivate">Retirer la licence de ce PC</button>
+        </div>
+        <div id="lic-replace" class="form hidden mt12">
+          <label class="lbl-strong" for="lic-replace-input">Nouvelle clé de licence (SASSO1…)</label>
+          <textarea class="key" id="lic-replace-input" spellcheck="false" placeholder="SASSO1.xxxxx.xxxxx"></textarea>
+          <p class="mini mt10">La nouvelle clé remplace la licence enregistrée sur cette Console. Elle doit contenir le code machine de ce PC.</p>
+          <div class="form-actions">
+            <button class="primary" id="btn-lic-apply">Appliquer la clé</button>
+            <button class="ghost" id="btn-lic-cancel">Annuler</button>
+          </div>
+        </div>
       </div>
     </div>
 
     <div class="view hidden" id="view-settings">
       <div class="panel">
-        <h3>Identité de la boutique</h3>
+        <h3>Relais d'activation à distance</h3>
+        <p class="muted" id="s-relay-state">—</p>
         <div class="form-grid">
-          <label>Nom affiché</label><input id="s-company" maxlength="60">
-          <label>Téléphone de support</label><input id="s-support" maxlength="30">
+          <label>URL du relais</label>
+          <input id="s-relay-url" placeholder="https://sassomar-relais.<sous-domaine>.workers.dev" spellcheck="false">
+          <label>Jeton admin</label>
+          <input id="s-relay-token" type="password" autocomplete="off" spellcheck="false" placeholder="Coller ADMIN_TOKEN (jamais réaffiché)">
         </div>
-        <div class="form-actions"><button class="primary" id="btn-save-settings">Enregistrer</button></div>
+        <div class="form-actions">
+          <button class="primary" id="btn-save-relay">Enregistrer le relais</button>
+          <button class="ghost" id="btn-test-relay">Tester la connexion</button>
+          <button class="ghost" id="btn-clear-relay">Revenir à vendor/relais.json</button>
+        </div>
+        <p class="mini mt10">Le jeton reste sur ce PC (base de la Console), n'est jamais réaffiché ni compilé dans les applications clients. Pour changer de compte Cloudflare : déployez le relais sur le nouveau compte, puis collez ici la nouvelle URL et le nouveau jeton (et mettez à jour l'URL des prochaines compilations dans shell/src/main/relay-config.json).</p>
       </div>
       <div class="panel">
-        <h3>Données</h3>
-        <p class="muted">Tout est stocké sur ce PC, dans le dossier de l'application. Aucune donnée ne sort de la machine.</p>
+        <h3>Données et sauvegarde</h3>
+        <p class="muted">Clients, appareils et journal sont stockés uniquement sur ce PC, dans le dossier de données de la Console.</p>
+        <div class="kv mt12" id="s-data-info"></div>
         <div class="form-actions">
-          <button class="ghost" id="btn-backup">Sauvegarder (copie .db)</button>
-          <button class="danger" id="btn-reset">Effacer les données locales</button>
+          <button class="primary" id="btn-backup">Sauvegarder la base</button>
+          <button class="ghost" id="btn-open-dir">Ouvrir le dossier de données</button>
+          <button class="danger" id="btn-reset">Effacer clients et appareils</button>
         </div>
+        <p class="mini mt10">La sauvegarde enregistre une copie complète de la base à l'endroit choisi. « Effacer clients et appareils » supprime définitivement les fiches et leurs machines, mais pas la licence de cette Console.</p>
+      </div>
+      <div class="panel">
+        <h3>À propos de la Console</h3>
+        <div class="kv" id="s-about"></div>
       </div>
     </div>
   </div>

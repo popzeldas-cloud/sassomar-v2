@@ -2,6 +2,9 @@
 const crypto = require('node:crypto');
 
 const KEY_PREFIX = 'SASSO1';
+const ORDER_PREFIX = 'SASSOR1';
+const ORDER_LID_RE = /^SO-[A-Z0-9-]{4,}$/;
+const ORDER_MACHINE_RE = /^([A-Z0-9]{4}-){3}[A-Z0-9]{4}$/;
 const APP_SALT = 'sassomar.local.v1.7f21a9c4';
 const DAY = 86400000;
 const PLANS = { Standard: 1, Pro: 2, Business: 3, Entreprise: 4 };
@@ -27,20 +30,66 @@ function newLicenceId() {
   return 'SO-' + out.slice(0, -1);
 }
 
-function signKey(payload, privateKey) {
+function signWith(prefix, payload, privateKey) {
   const body = canonical(payload);
   const sig = crypto.sign(null, Buffer.from(body), privateKey);
-  return `${KEY_PREFIX}.${b64u(Buffer.from(body, 'utf8'))}.${b64u(sig)}`;
+  return `${prefix}.${b64u(Buffer.from(body, 'utf8'))}.${b64u(sig)}`;
 }
 
-function splitKey(key) {
+function signKey(payload, privateKey) {
+  return signWith(KEY_PREFIX, payload, privateKey);
+}
+
+function signOrder(payload, privateKey) {
+  return signWith(ORDER_PREFIX, payload, privateKey);
+}
+
+function splitKey(key, prefix = KEY_PREFIX) {
   const parts = String(key || '').trim().replace(/\s+/g, '').split('.');
-  if (parts.length !== 3 || parts[0] !== KEY_PREFIX) return null;
+  if (parts.length !== 3 || parts[0] !== prefix) return null;
   try {
     return { payload: JSON.parse(unb64u(parts[1]).toString('utf8')), sig: unb64u(parts[2]) };
   } catch {
     return null;
   }
+}
+
+function verifyOrder(key, publicKey) {
+  const parsed = splitKey(key, ORDER_PREFIX);
+  if (!parsed) return { ok: false, reason: 'format', message: 'Ordre illisible : il doit commencer par SASSOR1.' };
+  if (!publicKey) return { ok: false, reason: 'publickey', message: 'Clé publique du fabricant absente.' };
+  let valid = false;
+  try {
+    valid = crypto.verify(null, Buffer.from(canonical(parsed.payload)), publicKey, parsed.sig);
+  } catch {
+    return { ok: false, reason: 'signature', message: 'Signature illisible : ordre corrompu.' };
+  }
+  if (!valid) return { ok: false, reason: 'signature', message: 'Signature invalide : ordre non émis par SassOmar.' };
+  const p = parsed.payload;
+  if (!p || typeof p !== 'object') return { ok: false, reason: 'payload', message: 'Ordre vide.' };
+  const errors = [];
+  if (p.type !== 'revoke') errors.push("Type d'ordre inconnu.");
+  if (p.v !== 1) errors.push("Version d'ordre non supportée.");
+  if (typeof p.lid !== 'string' || !ORDER_LID_RE.test(p.lid)) errors.push('Identifiant de licence invalide.');
+  if (p.machine !== '*' && !(typeof p.machine === 'string' && ORDER_MACHINE_RE.test(p.machine))) errors.push('Machine invalide dans l\'ordre.');
+  if (!Number.isInteger(p.issuedAt) || p.issuedAt <= 0) errors.push("Date d'émission de l'ordre manquante.");
+  if (errors.length) return { ok: false, reason: 'payload', message: errors.join(' ') };
+  return { ok: true, payload: p };
+}
+
+function orderId(order) {
+  return order.lid + '@' + order.machine;
+}
+
+// Cle du marqueur miroir pour la liste revoquee : ancree sur APP_SALT + guid/bios,
+// volontairement independante de installId (effacer le dossier de donnees ne l'efface pas).
+function twinRevokeKey(factors) {
+  const material = [normalizeId(factors && factors.guid), normalizeId(factors && factors.bios), APP_SALT].join('|');
+  return crypto.hkdfSync('sha256', Buffer.from(material), Buffer.from(APP_SALT), Buffer.from('sassomar-twin-revoke'), 32);
+}
+
+function twinRevokeTag(factors, lid) {
+  return crypto.createHmac('sha256', Buffer.from(twinRevokeKey(factors))).update(String(lid || '').toUpperCase()).digest('hex');
 }
 
 function verifyKey(key, publicKey) {
@@ -163,7 +212,8 @@ function defaultsFor(plan) {
 module.exports = {
   PLANS,
   canonical, b64u, unb64u, newLicenceId,
-  signKey, verifyKey,
+  signKey, verifyKey, signOrder, verifyOrder, orderId,
   seal, unseal, bindingForMachine, evaluate, frDate,
+  twinRevokeKey, twinRevokeTag,
   defaultsFor
 };

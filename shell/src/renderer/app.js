@@ -55,7 +55,12 @@ function renderGate() {
 
   let body = '';
   const alerts = [...(st.errors || []), ...(st.warnings || [])];
-  if (st.activated && !st.valid) {
+  if (st.revoked && !st.valid) {
+    $('#gate-kicker').textContent = 'Licence révoquée';
+    body += `<div class="alert bad">${esc(st.loadError || 'Cette licence a été révoquée par le fabricant. Contactez SassOmar pour obtenir une nouvelle licence.')}</div>`;
+    body += `<div class="lock"><div class="icon">⛔</div><h2>Application verrouillée</h2>
+      <p class="muted">Cette licence a été révoquée par le fabricant. Vos données sont conservées : envoyez votre code machine à SassOmar pour recevoir une nouvelle licence.</p></div>`;
+  } else if (st.activated && !st.valid) {
     $('#gate-kicker').textContent = st.trial ? "Licence d'évaluation terminée" : 'Licence non valable sur ce poste';
     body += alerts.map((m) => `<div class="alert ${st.errors.includes(m) ? 'bad' : 'warn'}">${esc(m)}</div>`).join('');
     body += `<div class="lock"><div class="icon">🔒</div><h2>Accès suspendu</h2>
@@ -124,5 +129,14 @@ window.sass.onLicenceChange((s) => {
   S.status = s;
   if (!s.valid) renderGate();
 });
+
+if (window.sass.relay) {
+  window.sass.relay.onNotice((text) => {
+    const el = document.getElementById('relay-note');
+    if (!el) return;
+    el.textContent = text || '';
+    el.classList.toggle('hidden', !text);
+  });
+}
 
 boot();

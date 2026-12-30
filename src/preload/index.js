@@ -33,7 +33,8 @@ contextBridge.exposeInMainWorld('sass', {
     logs: (limit) => call('store:logs', limit),
     setting: (key) => call('store:setting', key),
     setSetting: (key, value) => call('store:setSetting', { key, value }),
-    export: (kind) => call('store:export', kind)
+    export: (kind) => call('store:export', kind),
+    backup: () => call('store:backup')
   },
   factory: {
     status: () => call('factory:status'),
@@ -53,6 +54,15 @@ contextBridge.exposeInMainWorld('sass', {
     revoke: (lid) => call('keygen:revoke', lid),
     remove: (lid) => call('keygen:delete', lid),
     saveKey: (input) => call('keygen:saveKey', input)
+  },
+  relay: {
+    status: () => call('relay:status'),
+    state: () => call('relay:state'),
+    send: (input) => call('relay:send', input),
+    reset: (code) => call('relay:reset', code),
+    configure: (input) => call('relay:configure', input),
+    clearConfig: () => call('relay:clearConfig'),
+    attach: (input) => call('relay:attach', input)
   },
   onLicenceChange: (cb) => ipcRenderer.on('licence:changed', (_e, s) => cb(s))
 });

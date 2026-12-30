@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS access_log (
   result TEXT NOT NULL, reason TEXT DEFAULT ''
 );
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS presence (
+  code TEXT PRIMARY KEY,
+  app TEXT DEFAULT '', version TEXT DEFAULT '', platform TEXT DEFAULT '',
+  interval INTEGER DEFAULT 0,
+  first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_devices_client ON devices(client_id);
 CREATE INDEX IF NOT EXISTS idx_log_ts ON access_log(ts DESC);
 `;
@@ -49,7 +55,7 @@ class Store {
       this.jsonFile = path.join(dir, 'sassomar.json');
       this.data = fs.existsSync(this.jsonFile)
         ? JSON.parse(fs.readFileSync(this.jsonFile, 'utf8'))
-        : { clients: [], devices: [], log: [], nextClient: 1, nextDevice: 1, nextLog: 1 };
+        : { clients: [], devices: [], presence: [], log: [], nextClient: 1, nextDevice: 1, nextLog: 1 };
       return;
     }
     this.db = seed(this.file);
@@ -270,9 +276,32 @@ class Store {
     return { clients, devices, blocked, recent, perPlan };
   }
 
+  backup(dest) {
+    const target = String(dest || '');
+    if (!target) throw new Error('Destination de sauvegarde manquante.');
+    if (this.jsonMode) {
+      this.saveJson();
+      fs.copyFileSync(this.jsonFile, target);
+    } else {
+      try {
+        this.db.exec("VACUUM INTO '" + target.replace(/'/g, "''") + "'");
+      } catch {
+        fs.copyFileSync(this.file, target);
+      }
+    }
+    return { file: target };
+  }
+
   csv(kind) {
     const esc = (v) => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"';
     const rows = [['Type', 'Colonnes']];
+    if (kind === 'journal') {
+      rows[0] = ['Horodatage', 'Evenement', 'Machine', 'Client', 'Detail'];
+      for (const r of this.logs(1000)) {
+        rows.push([new Date(r.ts).toLocaleString('fr-FR'), r.result, r.code, r.client_name || '', r.reason]);
+      }
+      return '\ufeff' + rows.map((r) => r.map(esc).join(';')).join('\r\n');
+    }
     if (kind === 'clients') {
       rows[0] = ['Nom', 'Telephone', 'Ville', 'Formule', 'Statut', 'Machines', 'Cree le', 'Note'];
       for (const c of this.listClients()) {
@@ -287,6 +316,61 @@ class Store {
       }
     }
     return '' + rows.map((r) => r.map(esc).join(';')).join('\r\n');
+  }
+
+  /* ---------- presence : postes vus par le relais (table dediee, jamais dans devices) ---------- */
+  presenceSync(posts) {
+    const now = Date.now();
+    const keep = now - 5 * 60 * 1000;
+    const rows = (posts || []).filter((p) => p && p.code && p.ageMs !== null && p.ageMs !== undefined);
+    if (this.db) {
+      const get = this.db.prepare('SELECT first_seen FROM presence WHERE code=?');
+      const up = this.db.prepare(
+        'INSERT INTO presence(code,app,version,platform,interval,first_seen,last_seen) VALUES (?,?,?,?,?,?,?) ' +
+        'ON CONFLICT(code) DO UPDATE SET app=excluded.app, version=excluded.version, platform=excluded.platform, interval=excluded.interval, last_seen=excluded.last_seen'
+      );
+      for (const p of rows) {
+        const last = now - Number(p.ageMs);
+        const cur = get.get(p.code);
+        up.run(p.code, p.app || '', p.version || '', p.platform || '', Number(p.interval) || 0, cur ? cur.first_seen : last, last);
+      }
+      this.db.prepare('DELETE FROM presence WHERE last_seen < ?').run(keep);
+      return;
+    }
+    this.data.presence = this.data.presence || [];
+    for (const p of rows) {
+      const last = now - Number(p.ageMs);
+      const cur = this.data.presence.find((x) => x.code === p.code);
+      if (cur) {
+        cur.app = p.app || ''; cur.version = p.version || ''; cur.platform = p.platform || '';
+        cur.interval = Number(p.interval) || 0; cur.last_seen = last;
+      } else {
+        this.data.presence.push({
+          code: p.code, app: p.app || '', version: p.version || '', platform: p.platform || '',
+          interval: Number(p.interval) || 0, first_seen: last, last_seen: last
+        });
+      }
+    }
+    this.data.presence = this.data.presence.filter((x) => x.last_seen >= keep);
+    this.saveJson();
+  }
+
+  presenceUnknown() {
+    const known = new Set((this.listDevices() || []).map((d) => String(d.code || '').toUpperCase()));
+    const rows = this.db
+      ? this.db.prepare('SELECT * FROM presence ORDER BY last_seen DESC').all()
+      : (this.data.presence || []).slice().sort((a, b) => b.last_seen - a.last_seen);
+    return rows.filter((r) => !known.has(String(r.code).toUpperCase()));
+  }
+
+  presenceRemove(code) {
+    const up = String(code || '').trim().toUpperCase();
+    if (this.db) this.db.prepare('DELETE FROM presence WHERE code=?').run(up);
+    else {
+      this.data.presence = (this.data.presence || []).filter((x) => x.code !== up);
+      this.saveJson();
+    }
+    return true;
   }
 
   getSetting(key, fallback = '') {

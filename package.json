@@ -11,6 +11,7 @@
     "selftest": "electron . --selftest",
     "shell": "electron shell",
     "shell:selftest": "electron shell --selftest",
+    "test:relay": "node --test tests/*.test.cjs relay/test/*.test.mjs",
     "build:app": "node factory/build.cjs",
     "icons": "python tools/make-icon.py",
     "keys:init": "node tools/keys.cjs",

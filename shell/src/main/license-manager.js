@@ -7,6 +7,9 @@ const { app } = require('electron');
 const lic = require('../shared/license');
 const { readFactors, diffFactors } = require('../shared/machine');
 
+const REVOKED_MSG = 'Cette licence a été révoquée par le fabricant. Contactez SassOmar pour obtenir une nouvelle licence.';
+const OLD_TWIN_RE = /^[a-f0-9]{64}$/i;
+
 function resolveDirs(manifest) {
   if (process.env.SASSOMAR_LICENCE_DIR) {
     const dir = path.resolve(process.env.SASSOMAR_LICENCE_DIR);
@@ -36,13 +39,20 @@ class LicenseManager {
     this.twin = twin;
     this.mode = mode;
     this.licFile = path.join(dir, 'licence.dat');
+    this.revokedFile = path.join(dir, 'revoked.dat');
     this.stateFile = path.join(dir, 'state.json');
     this.twinFile = path.join(twin, 'marker');
     fs.mkdirSync(twin, { recursive: true });
     this.publicKey = this.loadPublicKey();
     this.factors = null;
     this.payload = null;
+    this.revoked = [];
     this.state = this.readState();
+    if (!this.state.relaySecret) {
+      // Secret propre a l'installation, exige par le relais apres sa premiere presence.
+      this.state.relaySecret = crypto.randomBytes(32).toString('hex');
+      this.writeState();
+    }
   }
 
   loadPublicKey() {
@@ -100,23 +110,148 @@ class LicenseManager {
     return null;
   }
 
-  writeTwin(payload) {
-    const tag = crypto.createHmac('sha256', payload.lid + this.factors.code)
+  readTwinFile() {
+    let raw = '';
+    try {
+      raw = fs.readFileSync(this.twinFile, 'utf8').trim();
+    } catch {
+      return { tag: null, revoked: [] };
+    }
+    if (!raw) return { tag: null, revoked: [] };
+    if (OLD_TWIN_RE.test(raw)) {
+      // Ancien format (tag brut) : migre en JSON en conservant la liste revoked existante (aucune ici).
+      const migrated = { tag: raw, revoked: [] };
+      this.writeTwinFile(migrated);
+      return migrated;
+    }
+    try {
+      const data = JSON.parse(raw);
+      return {
+        tag: typeof data.tag === 'string' && data.tag ? data.tag : null,
+        revoked: Array.isArray(data.revoked) ? data.revoked.filter((t) => typeof t === 'string' && t) : []
+      };
+    } catch {
+      return { tag: null, revoked: [] };
+    }
+  }
+
+  writeTwinFile(data) {
+    const clean = {
+      tag: data && data.tag ? String(data.tag) : null,
+      revoked: [...new Set(((data && data.revoked) || []).filter((t) => typeof t === 'string' && t))]
+    };
+    if (!clean.tag && !clean.revoked.length) {
+      if (fs.existsSync(this.twinFile)) fs.unlinkSync(this.twinFile);
+      return;
+    }
+    fs.writeFileSync(this.twinFile, JSON.stringify(clean, null, 2));
+  }
+
+  twinTagFor(payload) {
+    return crypto.createHmac('sha256', payload.lid + this.factors.code)
       .update(this.state.installId + '|' + (payload.nonce || ''))
       .digest('hex');
-    fs.writeFileSync(this.twinFile, tag);
+  }
+
+  writeTwin(payload) {
+    // Toute ecriture du miroir conserve la liste revoked existante.
+    const twin = this.readTwinFile();
+    twin.tag = this.twinTagFor(payload);
+    this.writeTwinFile(twin);
+  }
+
+  clearTwinTag() {
+    const twin = this.readTwinFile();
+    if (!twin.tag) return;
+    twin.tag = null;
+    this.writeTwinFile(twin);
   }
 
   checkTwin(payload) {
-    try {
-      const tag = fs.readFileSync(this.twinFile, 'utf8').trim();
-      const expected = crypto.createHmac('sha256', payload.lid + this.factors.code)
-        .update(this.state.installId + '|' + (payload.nonce || ''))
-        .digest('hex');
-      return tag === expected ? null : 'marqueur';
-    } catch {
-      return 'absent';
+    const twin = this.readTwinFile();
+    if (!twin.tag) return 'absent';
+    return twin.tag === this.twinTagFor(payload) ? null : 'marqueur';
+  }
+
+  stableFactors(factors) {
+    const f = factors && factors.guid && factors.bios ? factors : (this.state.factors || factors || {});
+    return { guid: f.guid || '', bios: f.bios || '' };
+  }
+
+  loadRevoked(factors) {
+    let entries = [];
+    if (fs.existsSync(this.revokedFile)) {
+      try {
+        const opened = lic.unseal(fs.readFileSync(this.revokedFile, 'utf8').trim(), factors);
+        if (opened.ok && opened.payload && Array.isArray(opened.payload.revoked)) entries = opened.payload.revoked;
+      } catch { entries = []; }
     }
+    this.revoked = entries;
+    return entries;
+  }
+
+  saveRevoked(factors) {
+    fs.writeFileSync(this.revokedFile, lic.seal({ revoked: this.revoked }, factors), 'utf8');
+  }
+
+  isRevokedLid(lid, factors) {
+    const up = String(lid || '').toUpperCase();
+    if (!up) return false;
+    const entries = this.loadRevoked(factors);
+    if (entries.some((r) => String(r.lid || '').toUpperCase() === up)) return true;
+    const tag = lic.twinRevokeTag(this.stableFactors(factors), up);
+    return this.readTwinFile().revoked.includes(tag);
+  }
+
+  dropActiveLicence() {
+    if (fs.existsSync(this.licFile)) fs.unlinkSync(this.licFile);
+    this.clearTwinTag();
+    this.payload = null;
+    this.state.revoked = true;
+    this.writeState();
+  }
+
+  async processRevoke(item) {
+    const factors = await this.machine();
+    if (!factors) return { ok: false, reason: 'machine' };
+    const verified = lic.verifyOrder(item && item.key, this.publicKey && this.publicKey.pem);
+    if (!verified.ok) return { ok: false, reason: verified.reason };
+    const order = verified.payload;
+    const code = String(factors.code || this.state.boundCode || '').toUpperCase();
+    if (order.machine !== '*' && String(order.machine).toUpperCase() !== code) {
+      return { ok: false, reason: 'machine' };
+    }
+    const id = lic.orderId(order);
+    const tf = this.stableFactors(factors);
+    const tag = lic.twinRevokeTag(tf, order.lid);
+    const entries = this.loadRevoked(factors);
+    const twin = this.readTwinFile();
+    const known = entries.some((r) => r.id === id)
+      || entries.some((r) => String(r.lid).toUpperCase() === String(order.lid).toUpperCase())
+      || twin.revoked.includes(tag);
+    let applied = false;
+    if (!known) {
+      this.revoked = [...entries, {
+        id, lid: order.lid, machine: order.machine, issuedAt: order.issuedAt, at: Date.now()
+      }];
+      this.saveRevoked(factors);
+      applied = true;
+    } else if (!entries.some((r) => r.id === id)) {
+      this.revoked = [...entries, {
+        id, lid: order.lid, machine: order.machine, issuedAt: order.issuedAt, at: Date.now()
+      }];
+      this.saveRevoked(factors);
+    }
+    if (!twin.revoked.includes(tag)) {
+      twin.revoked = [...twin.revoked, tag];
+      this.writeTwinFile(twin);
+    }
+    let activeRevoked = false;
+    if (this.payload && String(this.payload.lid).toUpperCase() === String(order.lid).toUpperCase()) {
+      this.dropActiveLicence();
+      activeRevoked = true;
+    }
+    return { ok: true, id, lid: order.lid, machine: order.machine, applied, activeRevoked, needsAck: !item.acked };
   }
 
   async activate(rawKey) {
@@ -142,6 +277,10 @@ class LicenseManager {
     if (p.expires && Date.now() > p.expires) {
       return { ok: false, message: 'Cette licence a expire le ' + lic.frDate(p.expires) + '.' };
     }
+    // Refus hors ligne d'une licence revoquee : stockage scelle + marqueur miroir (sans reseau).
+    if (this.isRevokedLid(p.lid, factors)) {
+      return { ok: false, revoked: true, message: REVOKED_MSG };
+    }
     this.payload = { ...p, __key: key };
     fs.writeFileSync(this.licFile, lic.seal(this.payload, factors), 'utf8');
     this.state.factors = { code: factors.code };
@@ -149,6 +288,7 @@ class LicenseManager {
     this.state.boundCode = factors.code;
     this.state.cachedCode = { code: factors.code };
     this.state.machineDrift = [];
+    this.state.revoked = false;
     this.state.activations = (this.state.activations || 0) + 1;
     this.state.activatedAt = Date.now();
     this.writeState();
@@ -159,7 +299,10 @@ class LicenseManager {
   async load() {
     const factors = await this.machine();
     if (!factors) return { activated: false, error: 'machine' };
-    if (!fs.existsSync(this.licFile)) return { activated: false };
+    if (!fs.existsSync(this.licFile)) {
+      if (this.state.revoked) return { activated: false, revoked: true, error: REVOKED_MSG };
+      return { activated: false };
+    }
     const sealed = fs.readFileSync(this.licFile, 'utf8').trim();
     const opened = lic.unseal(sealed, factors);
     if (!opened.ok) {
@@ -188,6 +331,12 @@ class LicenseManager {
     if (lic.canonical(check.payload) !== lic.canonical(stored)) {
       return { activated: false, error: 'Contenu de licence altere.', machineCode: factors.code };
     }
+    if (this.isRevokedLid(stored.lid, factors)) {
+      // Licence restauree depuis une sauvegarde apres revocation : on la retire (donnees intactes).
+      this.payload = { ...opened.payload };
+      this.dropActiveLicence();
+      return { activated: false, revoked: true, error: REVOKED_MSG, machineCode: factors.code };
+    }
     this.payload = opened.payload;
     return { activated: true };
   }
@@ -198,6 +347,7 @@ class LicenseManager {
     const base = {
       activated: Boolean(this.payload),
       loadError: loaded.error || null,
+      revoked: Boolean(loaded.revoked || (this.state.revoked && !this.payload)),
       foreign: Boolean(loaded.foreign),
       machineCode: factors ? factors.code : '(illisible)',
       degraded: Boolean(factors && factors.degraded),
@@ -232,12 +382,10 @@ class LicenseManager {
   }
 
   deactivate() {
-    if (fs.existsSync(this.licFile)) fs.unlinkSync(this.licFile);
-    if (fs.existsSync(this.twinFile)) fs.unlinkSync(this.twinFile);
-    this.payload = null;
-    this.writeState();
+    // La liste revoked du miroir survit a la desactivation : seul le tag de licence est retire.
+    this.dropActiveLicence();
     return { ok: true, message: 'Licence retiree de cette machine.' };
   }
 }
 
-module.exports = { LicenseManager };
+module.exports = { LicenseManager, REVOKED_MSG };

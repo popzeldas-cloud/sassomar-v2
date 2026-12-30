@@ -177,14 +177,38 @@ function remove(lid) {
   return row;
 }
 
+function signRevokesFor(row) {
+  const keys = loadKeys();
+  const issuedAt = Date.now();
+  const machines = [];
+  for (const b of row.bindings || []) {
+    const m = String(b.machine || '').toUpperCase();
+    if (m && !machines.includes(m)) machines.push(m);
+  }
+  return machines.map((machine) => {
+    const payload = { type: 'revoke', v: 1, kid: keys.kid, lid: row.lid, machine, issuedAt };
+    return { id: lic.orderId(payload), machine, issuedAt, key: lic.signOrder(payload, keys.privateKey) };
+  });
+}
+
 function revoke(lid) {
   const db = loadDb();
   const row = find(db, lid);
-  row.revoked = true;
-  row.nonce = crypto.randomBytes(12).toString('hex');
-  saveDb(db);
+  let changed = false;
+  if (!row.revoked) {
+    row.revoked = true;
+    row.nonce = crypto.randomBytes(12).toString('hex');
+    changed = true;
+  }
+  if (!Array.isArray(row.revokes) || !row.revokes.length) {
+    // Un ordre signe par machine liee ; conserve sur la ligne pour renvoyer sans re-signer.
+    const orders = signRevokesFor(row);
+    if (orders.length) { row.revokes = orders; changed = true; }
+  }
+  if (changed) saveDb(db);
   return {
     row,
+    orders: row.revokes || [],
     note: "Licence marquee revoquee dans votre registre : elle ne peut plus etre re-emise ni rattachee a une machine."
   };
 }
@@ -202,6 +226,7 @@ function summary(row) {
     expires: row.expires ? new Date(row.expires).toLocaleDateString('fr-FR') : 'illimitée',
     expiresAt: row.expires || null,
     revoked: Boolean(row.revoked),
+    revokes: (row.revokes || []).map((r) => ({ id: r.id, machine: r.machine, issuedAt: r.issuedAt })),
     trial: row.bindings.some((b) => b.machine === '*'),
     note: row.note || '',
     lastKey: row.history && row.history[0] ? row.history[0].key : null
@@ -210,5 +235,5 @@ function summary(row) {
 
 module.exports = {
   dir,
-  loadKeys, loadDb, saveDb, create, bind, unbind, issue, setSlots, revoke, remove, summary
+  loadKeys, loadDb, saveDb, create, bind, unbind, issue, setSlots, revoke, signRevokesFor, remove, summary
 };

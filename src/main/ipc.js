@@ -4,10 +4,12 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { makeFactory } = require('./factory');
 const { makeKeygen } = require('./keygen');
+const { makeRelay } = require('./relay');
 
 function registerIpc({ licensing, store, getState, setState }) {
   const factory = makeFactory({ store });
   const keygen = makeKeygen();
+  const relay = makeRelay({ keygen, store });
   const requireLicence = () => {
     const s = getState();
     if (!s.valid) {
@@ -78,7 +80,8 @@ function registerIpc({ licensing, store, getState, setState }) {
   handle('store:setting', (key) => store.getSetting(key));
   handle('store:setSetting', ({ key, value }) => store.setSetting(key, value));
   handle('store:export', async ({ kind }) => {
-    const name = kind === 'clients' ? 'sassomar-clients.csv' : 'sassomar-appareils.csv';
+    const names = { clients: 'sassomar-clients.csv', devices: 'sassomar-appareils.csv', journal: 'sassomar-journal.csv' };
+    const name = names[kind] || names.devices;
     const win = require('electron').BrowserWindow.getFocusedWindow();
     const res = await dialog.showSaveDialog(win, {
       title: 'Exporter',
@@ -87,6 +90,18 @@ function registerIpc({ licensing, store, getState, setState }) {
     });
     if (res.canceled || !res.filePath) return { saved: false };
     fs.writeFileSync(res.filePath, store.csv(kind), 'utf8');
+    return { saved: true, file: res.filePath };
+  });
+  handle('store:backup', async () => {
+    const stamp = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    const win = require('electron').BrowserWindow.getFocusedWindow();
+    const res = await dialog.showSaveDialog(win, {
+      title: 'Sauvegarder la base de la Console',
+      defaultPath: path.join(app.getPath('documents'), 'sassomar-sauvegarde-' + stamp + (store.jsonMode ? '.json' : '.db')),
+      filters: [{ name: 'Base SassOmar', extensions: ['db', 'json'] }]
+    });
+    if (res.canceled || !res.filePath) return { saved: false };
+    store.backup(res.filePath);
     return { saved: true, file: res.filePath };
   });
 
@@ -110,9 +125,49 @@ function registerIpc({ licensing, store, getState, setState }) {
   handle('keygen:list', () => keygen.list());
   handle('keygen:create', (opts) => keygen.create(opts));
   handle('keygen:bind', (input) => keygen.bind(input));
-  handle('keygen:revoke', (lid) => keygen.revoke(lid));
+  handle('keygen:revoke', async (lid) => {
+    const res = keygen.revoke(lid);
+    const orders = res.orders || [];
+    let sent = 0;
+    let relayError = '';
+    for (const o of orders) {
+      try {
+        await relay.revoke({ code: o.machine, key: o.key });
+        sent += 1;
+      } catch (e) {
+        relayError = e.message || String(e);
+        break;
+      }
+    }
+    return { licence: res.licence, note: res.note, total: orders.length, sent, relayError };
+  });
   handle('keygen:delete', (lid) => keygen.remove(lid));
   handle('keygen:saveKey', (input) => keygen.saveKey(input));
+
+  /* ---------- Relais : activation a distance ---------- */
+  handle('relay:status', () => relay.status(), false);
+  handle('relay:state', async () => {
+    const info = relay.status();
+    const res = await relay.state();
+    if (!res.configured) return { configured: false, url: '', posts: [], revokes: [], unknown: [] };
+    store.presenceSync(res.posts || []);
+    return { configured: true, url: info.url, posts: res.posts || [], revokes: res.revokes || [], unknown: store.presenceUnknown() };
+  });
+  handle('relay:send', (input) => relay.send(input || {}));
+  handle('relay:reset', (code) => relay.reset(code));
+  handle('relay:configure', (input) => relay.configure(input || {}));
+  handle('relay:clearConfig', () => relay.clearConfig());
+  handle('relay:attach', ({ code, clientId, label }) => {
+    const up = String(code || '').trim().toUpperCase();
+    if (!/^[A-Z0-9-]{4,40}$/.test(up)) throw new Error('Code machine invalide.');
+    if (!store.client(clientId)) throw new Error('Choisissez un client.');
+    const row = (store.presenceUnknown() || []).find((r) => String(r.code).toUpperCase() === up) || {};
+    const sys = { win32: 'Windows', darwin: 'macOS', linux: 'Linux' }[String(row.platform || '').toLowerCase()] || 'Autre';
+    const device = store.addDevice({ clientId: Number(clientId), code: up, label: label || '', platform: sys });
+    store.presenceRemove(up);
+    store.logAccess({ clientId: Number(clientId), code: up, result: 'rattache', reason: 'poste relais rattache' });
+    return device;
+  });
 }
 
 module.exports = { registerIpc };

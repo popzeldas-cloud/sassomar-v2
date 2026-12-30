@@ -16,6 +16,7 @@ if (SELFTEST) {
 }
 
 const { LicenseManager } = require('./license-manager');
+const { Relay } = require('./relay');
 const { registerIpc } = require('./ipc');
 
 function payloadDir() {
@@ -53,6 +54,10 @@ if (!gotLock) {
   let appWin = null;
   let licensing = null;
   let state = { valid: false, activated: false, errors: [], warnings: [] };
+  let relay = null;
+  let assistUntil = 0;
+  let assistTimer = null;
+  const ASSIST_MS = 10 * 60 * 1000;
 
   const createGateWindow = () => {
     gateWin = new BrowserWindow({
@@ -81,7 +86,8 @@ if (!gotLock) {
       if (!url.startsWith('file:')) e.preventDefault();
     });
     gateWin.loadFile(path.join(__dirname, '..', 'renderer', 'index.html'));
-    gateWin.on('closed', () => { gateWin = null; });
+    gateWin.on('closed', () => { gateWin = null; updateRelayMode(); });
+    updateRelayMode();
   };
 
   const licenceSummary = () => {
@@ -125,7 +131,7 @@ if (!gotLock) {
       title: APP_NAME,
       backgroundColor: '#ffffff',
       show: false,
-      autoHideMenuBar: true,
+      autoHideMenuBar: false,
       webPreferences: {
         contextIsolation: true,
         nodeIntegration: false,
@@ -146,8 +152,10 @@ if (!gotLock) {
     appWin.loadFile(entry);
     appWin.on('closed', () => {
       appWin = null;
+      updateRelayMode();
       if (state.valid) app.quit();
     });
+    updateRelayMode();
   };
 
   const enterApp = async () => {
@@ -155,7 +163,104 @@ if (!gotLock) {
     if (!state.valid) return { ok: false, error: (state.errors || [])[0] || 'Licence invalide.' };
     openAppWindow();
     if (gateWin && !gateWin.isDestroyed()) gateWin.close();
+    updateRelayMode();
     return { ok: true };
+  };
+
+  const updateRelayMode = () => {
+    if (!relay) return;
+    let mode = 'off';
+    if (gateWin && !gateWin.isDestroyed()) mode = 'fast';
+    else if (assistUntil > Date.now()) mode = 'fast';
+    else if (appWin && !appWin.isDestroyed() && state.valid) mode = 'slow';
+    relay.setMode(mode);
+  };
+
+  const relayNotice = (text) => {
+    if (gateWin && !gateWin.isDestroyed()) gateWin.webContents.send('relay:notice', text);
+  };
+
+  const refreshMenu = () => {
+    Menu.setApplicationMenu(Menu.buildFromTemplate([{
+      label: 'Aide',
+      submenu: [{
+        id: 'assist',
+        label: 'Être assisté (10 min)',
+        type: 'checkbox',
+        checked: assistUntil > Date.now(),
+        click: (item) => { if (item.checked) startAssist(); else stopAssist(); }
+      }]
+    }]));
+  };
+
+  const stopAssist = () => {
+    assistUntil = 0;
+    if (assistTimer) { clearTimeout(assistTimer); assistTimer = null; }
+    refreshMenu();
+    updateRelayMode();
+  };
+
+  const startAssist = () => {
+    assistUntil = Date.now() + ASSIST_MS;
+    if (assistTimer) clearTimeout(assistTimer);
+    assistTimer = setTimeout(() => {
+      assistTimer = null;
+      assistUntil = 0;
+      refreshMenu();
+      updateRelayMode();
+    }, ASSIST_MS);
+    if (assistTimer.unref) assistTimer.unref();
+    refreshMenu();
+    updateRelayMode();
+  };
+
+  const handleEnvelope = async ({ deliveryId, key }) => {
+    const res = await licensing.activate(key);
+    if (res.ok) state = await licensing.status();
+    await relay.sendAck({
+      code: relay.code, deliveryId,
+      lid: res.ok && state.licence ? state.licence.lid || '' : '',
+      ok: Boolean(res.ok), message: res.message || (res.ok ? 'ok' : 'echec')
+    });
+    if (res.ok) {
+      if (gateWin && !gateWin.isDestroyed()) gateWin.webContents.send('licence:changed', state);
+      await enterApp();
+    }
+    updateRelayMode();
+  };
+
+  const handleRevokes = async (list) => {
+    for (const item of list) {
+      let res = null;
+      try { res = await licensing.processRevoke(item); } catch { res = null; }
+      if (!res || !res.ok) continue;
+      if (res.activeRevoked) {
+        state = await licensing.status();
+        if (!gateWin || gateWin.isDestroyed()) createGateWindow();
+        if (gateWin && !gateWin.isDestroyed()) gateWin.webContents.send('licence:changed', state);
+        if (appWin && !appWin.isDestroyed()) appWin.close();
+      }
+      if (res.needsAck) {
+        await relay.sendAck({ code: relay.code, kind: 'revoke', id: res.id, ok: true, message: 'revoquee' });
+      }
+    }
+    updateRelayMode();
+  };
+
+  const startRelay = () => {
+    if (SELFTEST) return;
+    const code = state.machineCode && !String(state.machineCode).startsWith('(') ? state.machineCode : '';
+    relay = new Relay({
+      code,
+      secret: licensing.state.relaySecret,
+      app: APP_NAME,
+      version: app.getVersion(),
+      platform: process.platform,
+      isPackaged: app.isPackaged,
+      onEnvelope: (env) => handleEnvelope(env),
+      onNotice: (text) => relayNotice(text),
+      onRevokes: (items) => handleRevokes(items)
+    });
   };
 
   const scheduleCheck = async () => {
@@ -174,6 +279,7 @@ if (!gotLock) {
     } catch {
       /* erreur de lecture : on garde le dernier etat connu */
     }
+    updateRelayMode();
   };
 
   app.on('second-instance', () => {
@@ -185,7 +291,7 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
-    Menu.setApplicationMenu(null);
+    refreshMenu();
     session.defaultSession.setPermissionRequestHandler((wc, permission, cb) => cb(false));
     licensing = new LicenseManager(MANIFEST);
     await licensing.load();
@@ -197,6 +303,7 @@ if (!gotLock) {
       onEnter: enterApp,
       manifest: MANIFEST
     });
+    startRelay();
 
     if (SELFTEST) {
       const { runSelfTest } = require('./selftest');
@@ -226,6 +333,7 @@ if (!gotLock) {
     } else {
       createGateWindow();
     }
+    updateRelayMode();
     setInterval(scheduleCheck, RECHECK_MS).unref();
     app.on('activate', () => {
       if (BrowserWindow.getAllWindows().length === 0) {
@@ -237,6 +345,7 @@ if (!gotLock) {
 
   app.on('window-all-closed', () => { if (!SELFTEST) app.quit(); });
   app.on('before-quit', () => {
+    try { relay && relay.stop(); } catch { /* ignore */ }
     try { licensing && licensing.writeState(); } catch { /* ignore */ }
   });
 }

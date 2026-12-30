@@ -9,6 +9,7 @@ vendor/
 tools/android/
 factory/.build/
 factory/dist/
+.wrangler/
 .scratch*
 *.lnk
 npm-install.log

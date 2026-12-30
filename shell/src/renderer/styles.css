@@ -120,3 +120,15 @@ button[disabled] { opacity: .5; cursor: not-allowed; }
 }
 .toast.bad { border-left-color: #ff8d80; }
 @keyframes in { from { opacity: 0; transform: translateY(6px); } }
+
+/* ---------- assistance a distance : bandeau d'attente ---------- */
+.relay-note {
+  margin: 10px 0 0;
+  padding: 8px 11px;
+  border-radius: 8px;
+  border: 1px solid #d9c98f;
+  background: #fbf3dc;
+  color: #6b5310;
+  font-size: 12.5px;
+  line-height: 1.4;
+}

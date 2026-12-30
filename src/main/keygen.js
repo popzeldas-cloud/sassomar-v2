@@ -50,7 +50,7 @@ function makeKeygen() {
 
   const revoke = (lid) => withVendor((vendor) => {
     const res = vendor.revoke(lid);
-    return { licence: vendor.summary(res.row), note: res.note };
+    return { licence: vendor.summary(res.row), note: res.note, orders: res.orders || [] };
   });
 
   const remove = (lid) => withVendor((vendor) => {
