@@ -55,7 +55,7 @@ D:\SassOmar locale\
 │  │  ├─ license.js      (219 l.) SASSO1 + ordres SASSOR1, verifyKey/verifyOrder, seal/open, tags
 │  │  ├─ machine.js       (87 l.) facteurs Windows via PowerShell, code machine, dérive
 │  │  ├─ vendor.js       (239 l.) registre vendeur : create/bind/issue/revoke (signe les ordres)
-│  │  └─ vendor-public.json  clé PUBLIQUE fabricant (embarquée, elle est publique)
+│  │  └─ vendor-public.json  clé PUBLIQUE du clone (générée par keys:init, ignorée par git)
 │  ├─ preload\index.js    (68 l.) pont window.sass (store, factory, keygen, relay, licence)
 │  ├─ assets\icon.png     icône PNG source
 │  └─ renderer\
@@ -235,8 +235,11 @@ expiresAt, revoked, revokes[{id,machine,issuedAt}], trial, note, lastKey`.
 `relay/.wrangler/**` (état local wrangler), `node_modules/**`, `release/`, `dist/`, `pkg*/`,
 `shots/`, `factory/.build/`, `factory/dist/`, `*.log`. Le `.gitignore` couvre tout cela ;
 `install-et-github.bat` vérifie l'index avant le commit et avant tout push.
-En revanche `shell/src/main/relay-config.json` ne contient **que l'URL publique** du relais : il est
-versionné et recopié dans chaque exe compilé par l'Usine.
+Les identités de chaîne sont **locales à chaque clone** et ignorées par git :
+`src/shared/vendor-public.json`, `shell/src/shared/vendor-public.json` (générées par
+`npm run keys:init`) et `shell/src/main/relay-config.json` (URL publique du relais, recopiée
+dans chaque exe par l'Usine ; absente = URL par défaut). Chaque PC a sa propre chaîne : ses
+exe n'acceptent que les clés signées par sa clé privée `vendor/vendor-keys.json`.
 
 ⚠️ Régénérer la clé fabricant (`node tools/keys.cjs --force`) **invalide toutes les clés déjà livrées**.
 

@@ -6,6 +6,10 @@ pkg2/
 release/
 shots/
 vendor/
+# Identite de chaine propre a chaque clone (voir README section 1)
+src/shared/vendor-public.json
+shell/src/shared/vendor-public.json
+shell/src/main/relay-config.json
 tools/android/
 factory/.build/
 factory/dist/

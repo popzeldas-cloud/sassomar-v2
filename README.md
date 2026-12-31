@@ -12,23 +12,35 @@ données sur une autre machine ne donne pas accès à l'application.
 
 ---
 
-## 1. Toi, le vendeur : préparer une fois
+## 1. Chaque clone génère sa clé (à faire une fois par PC)
+
+Le dépôt est partagé, mais **chaque clone a sa propre chaîne de licence** : chaque PC
+(toi, Omar…) génère sa paire de clés, compile ses exe et émet ses clés. Une clé `SASSO1…`
+émise sur un PC ne fonctionne que sur les exe compilés depuis ce même clone.
 
 ```bash
 cd "D:\SassOmar locale"
 npm install
-npm run keys:init        # cree la cle Ed25519 du fabricant (une seule fois)
+npm run keys:init        # cree la cle Ed25519 de CE clone (une seule fois)
 ```
 
-`keys:init` écrit deux fichiers :
+`keys:init` écrit :
 
 - `vendor/vendor-keys.json` → **ta clé privée**. Ne l'envoie jamais, ne la mets dans aucun zip
   client, sauvegarde-la sur une clé USB ou un disque chiffré.
-- `src/shared/vendor-public.json` → la clé publique, intégrée dans l'application (copie
-  identique dans `shell/src/shared/` pour les SaaS compilés).
+- `src/shared/vendor-public.json` → la clé publique de CE clone, intégrée dans l'application
+  (copie identique dans `shell/src/shared/` pour les SaaS compilés).
+
+Ces identités locales ne sont **pas suivies par git** (`.gitignore`) :
+`src/shared/vendor-public.json`, `shell/src/shared/vendor-public.json` et
+`shell/src/main/relay-config.json` (URL du relais recopiée dans chaque exe compilé : écrire
+`{ "url": "https://..." }` sur chaque clone, ou laisser le fichier absent pour utiliser
+l'URL par défaut). `git pull` ne remplace donc jamais la clé d'un PC par celle d'un autre.
 
 ⚠️ Si tu perds `vendor-keys.json`, tu ne peux plus émettre de clés pour les versions déjà livrées.
-⚠️ Si tu régénères la clé (`--force`), toutes les clés précédemment livrées deviennent invalides.
+⚠️ Si tu régénères la clé (`--force`), toutes les clés précédemment livrées par CE clone deviennent invalides.
+⚠️ L'onglet **Émission** n'existe que quand la Console tourne depuis les sources (`npm start`)
+sur le PC qui possède `vendor/vendor-keys.json` ; l'exe compilé l'exclut volontairement.
 
 ## 2. Émettre une licence pour un client
 
