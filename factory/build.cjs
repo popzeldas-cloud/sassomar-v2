@@ -6,6 +6,8 @@ const { protectPayload } = require('./protect.cjs');
 
 const ROOT = path.join(__dirname, '..');
 const SHELL = path.join(ROOT, 'shell');
+const BUNDLED_BUILDER_CACHE = path.join(ROOT, '.electron-builder-cache');
+if (!process.env.ELECTRON_BUILDER_CACHE && fs.existsSync(BUNDLED_BUILDER_CACHE)) process.env.ELECTRON_BUILDER_CACHE = BUNDLED_BUILDER_CACHE;
 
 function parseArgs(argv) {
   const args = { obfuscate: true, targets: ['nsis', 'portable', 'apk'] };
