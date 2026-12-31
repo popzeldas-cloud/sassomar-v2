@@ -16,6 +16,10 @@ files:
 extraResources:
   - from: vendor/vendor-keys.json
     to: vendor-keys.json
+  - from: vendor
+    to: .
+    filter:
+      - relais.json
 extraMetadata:
   name: sassomar-console
 win:

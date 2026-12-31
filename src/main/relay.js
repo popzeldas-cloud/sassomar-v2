@@ -4,9 +4,9 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const lic = require('../shared/license');
 
-// vendor/relais.json = { url, token } : reste sur le PC du fabricant, jamais compile ni affiche.
-const ROOT = path.join(__dirname, '..', '..', 'vendor');
-const dir = process.env.SASSOMAR_VENDOR_DIR || ROOT;
+// relais.json = { url, token } : dans vendor/ en developpement, amorce depuis l'exe
+// (resources/relais.json) dans %ProgramData%\SassOmarVendor\ pour la Console compilee ; jamais affiche.
+const { dir } = require('../shared/vendor');
 const CONFIG_FILE = path.join(dir, 'relais.json');
 
 function validUrl(url) {

@@ -48,6 +48,10 @@ fonctionne dans la Console exe. Conséquence : toute personne qui possède cet e
 des clés SASSO1 valables pour les SaaS compilés depuis ce clone.
 ⚠️ Dans l'exe, le registre vendeur vit dans `%ProgramData%\SassOmarVendor\` (clé copiée au
 1er lancement + `licences.json`) ; `npm start` utilise le dossier `vendor/` du dépôt.
+⚠️ Si `vendor/relais.json` (URL + jeton admin du relais) existe au moment du `dist`, il est lui
+aussi scellé dans l'exe (`resources/relais.json`) et copié au 1er lancement dans
+`%ProgramData%\SassOmarVendor\relais.json` : l'onglet **Relais** est configuré d'emblée.
+Absent, le relais se renseigne dans **Réglages → Relais** (jamais réaffiché).
 
 ## 2. Émettre une licence pour un client
 

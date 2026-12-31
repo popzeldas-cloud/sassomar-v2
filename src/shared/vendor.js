@@ -15,9 +15,11 @@ function resolveVendorDir() {
     const base = process.env.ProgramData || process.env.APPDATA || os.homedir();
     const target = path.join(base, 'SassOmarVendor');
     fs.mkdirSync(target, { recursive: true });
-    const seed = path.join(process.resourcesPath, 'vendor-keys.json');
-    const keys = path.join(target, 'vendor-keys.json');
-    if (!fs.existsSync(keys) && fs.existsSync(seed)) fs.copyFileSync(seed, keys);
+    for (const name of ['vendor-keys.json', 'relais.json']) {
+      const seed = path.join(process.resourcesPath, name);
+      const dest = path.join(target, name);
+      if (!fs.existsSync(dest) && fs.existsSync(seed)) fs.copyFileSync(seed, dest);
+    }
     return target;
   }
   return path.join(__dirname, '..', '..', 'vendor');
