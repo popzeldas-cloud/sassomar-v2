@@ -1,12 +1,28 @@
 'use strict';
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const crypto = require('node:crypto');
 const lic = require('./license');
 
 const MACHINE_RE = /^([A-Z0-9]{4}-){3}[A-Z0-9]{4}$/;
-const ROOT = path.join(__dirname, '..', '..', 'vendor');
-const dir = process.env.SASSOMAR_VENDOR_DIR || ROOT;
+
+// Developpement (npm start, CLI) : vendor/ du depot. Exe compile : dossier inscriptible par PC,
+// amorce avec la cle scellee dans l'exe (resources/vendor-keys.json, copiee a la compilation).
+function resolveVendorDir() {
+  if (process.env.SASSOMAR_VENDOR_DIR) return path.resolve(process.env.SASSOMAR_VENDOR_DIR);
+  if (process.resourcesPath && !process.defaultApp) {
+    const base = process.env.ProgramData || process.env.APPDATA || os.homedir();
+    const target = path.join(base, 'SassOmarVendor');
+    fs.mkdirSync(target, { recursive: true });
+    const seed = path.join(process.resourcesPath, 'vendor-keys.json');
+    const keys = path.join(target, 'vendor-keys.json');
+    if (!fs.existsSync(keys) && fs.existsSync(seed)) fs.copyFileSync(seed, keys);
+    return target;
+  }
+  return path.join(__dirname, '..', '..', 'vendor');
+}
+const dir = resolveVendorDir();
 const KEYS_FILE = path.join(dir, 'vendor-keys.json');
 const DB_FILE = path.join(dir, 'licences.json');
 

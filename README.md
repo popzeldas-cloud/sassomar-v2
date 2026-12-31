@@ -1,14 +1,17 @@
-# SassOmar Console — application Windows sous licence
+# SassOmar Console — poste administrateur (accès libre)
 
-Application de bureau (Electron) livrée en **deux formats** et protégée contre l'usage multiple :
+La Console admin est l'application de bureau (Electron) du vendeur. Elle est livrée en **deux
+formats** et fonctionne en **accès libre** : toute personne qui possède l'exe dispose de toutes
+les fonctions (Clients, Appareils, Relais, Usine, **Émission**, Journal, Réglages), sur n'importe
+quel PC, sans clé ni activation.
 
 | Livrable | Fichier | Usage |
 |---|---|---|
-| Installateur | `dist/SassOmar-Setup-1.0.0.exe` | Double-clic, raccourci Bureau + Démarrer, désinstallation propre |
-| Portable | `dist/SassOmar-Portable-1.0.0.exe` | Un seul fichier à copier n'importe où, sans installation ni droits admin |
+| Installateur | `release/SassOmar-Setup-1.0.0.exe` | Double-clic, raccourci Bureau + Démarrer, désinstallation propre |
+| Portable | `release/SassOmar-Portable-1.0.0.exe` | Un seul fichier à copier n'importe où, sans installation ni droits admin |
 
-Dans les deux cas **la licence est attachée au PC** : copier le fichier `.exe` ou le dossier de
-données sur une autre machine ne donne pas accès à l'application.
+La protection par licence par PC s'applique aux **SaaS clients compilés par l'Usine** (coquille
+`shell/`), pas à la Console elle-même.
 
 ---
 
@@ -39,8 +42,12 @@ l'URL par défaut). `git pull` ne remplace donc jamais la clé d'un PC par celle
 
 ⚠️ Si tu perds `vendor-keys.json`, tu ne peux plus émettre de clés pour les versions déjà livrées.
 ⚠️ Si tu régénères la clé (`--force`), toutes les clés précédemment livrées par CE clone deviennent invalides.
-⚠️ L'onglet **Émission** n'existe que quand la Console tourne depuis les sources (`npm start`)
-sur le PC qui possède `vendor/vendor-keys.json` ; l'exe compilé l'exclut volontairement.
+⚠️ `npm run dist` exige `vendor/vendor-keys.json` (lancer `keys:init` avant) : la clé privée est
+**scellée dans l'exe compilé** (`resources/vendor-keys.json`) pour que l'onglet **Émission**
+fonctionne dans la Console exe. Conséquence : toute personne qui possède cet exe peut émettre
+des clés SASSO1 valables pour les SaaS compilés depuis ce clone.
+⚠️ Dans l'exe, le registre vendeur vit dans `%ProgramData%\SassOmarVendor\` (clé copiée au
+1er lancement + `licences.json`) ; `npm start` utilise le dossier `vendor/` du dépôt.
 
 ## 2. Émettre une licence pour un client
 
@@ -72,13 +79,17 @@ node tools/keygen-cli.cjs revoke SO-XXXX-XXXX-XXXX                       # marqu
 Un poste **ne peut pas** prendre deux places : le quota est bloquant côté émetteur, et chaque
 clé est signée (impossible d'ajouter une machine soi-même).
 
-## 3. Le client : installer et activer
+## 3. Le client : activer un SaaS compilé par l'Usine
 
-1. Il reçoit le `Setup…exe` (ou le `Portable…exe`) — par clé USB, WhatsApp, WeTransfer.
+La Console admin ne demande aucune activation. L'écran d'activation concerne les **SaaS clients
+compilés par l'Usine** (coquille `shell/` + clé publique du clone) :
+
+1. Le client reçoit l'exe du SaaS compilé depuis ton clone.
 2. Double-clic → l'application s'ouvre sur l'**écran d'activation**.
 3. Il copie son **code machine** et te l'envoie.
-4. Il colle la clé reçue, clique **Activer la licence**. Une seule fois.
-5. Après ça, l'application démarre directement sur la console.
+4. Tu lui renvoies une clé `SASSO1…` émise depuis ta Console (onglet Émission), liée à ce code.
+5. Il colle la clé reçue, clique **Activer la licence**. Une seule fois.
+6. Après ça, l'application démarre directement sur le SaaS.
 
 Aucune connexion Internet n'est nécessaire à cette étape.
 
@@ -86,12 +97,12 @@ Aucune connexion Internet n'est nécessaire à cette étape.
 s'applique, seulement déclenchée en ligne de commande :
 
 ```
-"SassOmar.exe" --activate="SASSO1.xxxxx.xxxxx"
+"MonSaaS.exe" --activate="SASSO1.xxxxx.xxxxx"
 ```
 
-Le résultat est écrit dans le journal de l'application et la console s'ouvre normalement.
+Le résultat est écrit dans le journal de l'application et le SaaS s'ouvre normalement.
 
-## 4. Ce qui est protégé, et comment
+## 4. Ce qui est protégé, et comment (SaaS clients)
 
 | Menace | Réponse |
 |---|---|
@@ -115,9 +126,10 @@ SmartScreen), obfuscation `bytenode`, ou agent matériel lié à la TPM 2.0.
 
 | Emplacement | Contenu |
 |---|---|
-| `%ProgramData%\SassOmar\` (installé) ou `<dossier du .exe>\SassOmar-Data\` (portable) | `licence.dat` scellé, `state.json`, `sassomar.db` (clients, appareils, journal) |
-| `%APPDATA%\SassOmarTwin\marker` | marqueur anti-copie |
-| `vendor\` (ton PC uniquement) | clés fabricant + historique des émissions |
+| `%ProgramData%\SassOmar\` (installé) ou `<dossier du .exe>\SassOmar-Data\` (portable) | `sassomar.db` (clients, appareils, journal de la Console) ; côté SaaS client : `licence.dat` scellé, `state.json` |
+| `%ProgramData%\SassOmarVendor\` (Console exe) | `vendor-keys.json` copié depuis l'exe au 1er lancement + `licences.json` (registre vendeur / Émission) |
+| `%APPDATA%\SassOmarTwin\marker` | marqueur anti-copie (SaaS client) |
+| `vendor\` (dépôt, npm start / CLI) | clés fabricant + historique des émissions en développement |
 
 Les clients de l'application (son fichier à lui) ne sortent jamais de son PC.
 

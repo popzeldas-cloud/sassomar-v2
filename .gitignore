@@ -3,7 +3,7 @@ dist/
 dist-keygen/
 pkg/
 pkg2/
-release/
+release*/
 shots/
 vendor/
 # Identite de chaine propre a chaque clone (voir README section 1)

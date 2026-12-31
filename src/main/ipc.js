@@ -10,18 +10,10 @@ function registerIpc({ licensing, store, getState, setState }) {
   const factory = makeFactory({ store });
   const keygen = makeKeygen();
   const relay = makeRelay({ keygen, store });
-  const requireLicence = () => {
-    const s = getState();
-    if (!s.valid) {
-      throw new Error(s.errors[0] || 'Licence invalide : l\'application est verrouillee.');
-    }
-    return s;
-  };
-
-  const handle = (channel, fn, guarded = true) => {
+  // La Console admin est en acces libre : toutes les fonctions sont disponibles sans licence.
+  const handle = (channel, fn) => {
     ipcMain.handle(channel, async (event, input) => {
       try {
-        if (guarded) requireLicence();
         return { ok: true, data: await fn(input) };
       } catch (e) {
         return { ok: false, error: String(e && e.message ? e.message : e) };
@@ -29,36 +21,27 @@ function registerIpc({ licensing, store, getState, setState }) {
     });
   };
 
-  handle('licence:status', () => licensing.status(), false);
-  handle('licence:activate', async (key) => {
-    const res = await licensing.activate(key);
-    if (res.ok) {
-      const s = await licensing.status();
-      setState(s);
-      store.logAccess({ result: 'activation', reason: s.licence ? s.licence.lid : '' });
-      return { ...res, status: s };
-    }
-    return res;
-  }, false);
-  handle('licence:deactivate', () => {
-    const res = licensing.deactivate();
-    setState({ valid: false, activated: false, errors: [], warnings: [] });
-    return res;
-  }, false);
+  handle('licence:status', () => licensing.freeStatus());
+  handle('licence:activate', async () => ({
+    ok: true,
+    message: 'Console admin : aucune activation requise.',
+    status: await licensing.freeStatus()
+  }));
+  handle('licence:deactivate', () => ({ ok: true, message: 'Console admin : acces libre, rien a retirer.' }));
   handle('licence:refresh', async () => {
-    const s = await licensing.status();
+    const s = await licensing.freeStatus();
     setState(s);
     return s;
-  }, false);
+  });
   handle('app:info', () => ({
     version: app.getVersion(),
     releaseName: licensing.mode,
     portable: Boolean(process.env.PORTABLE_EXECUTABLE_DIR)
-  }), false);
+  }));
   handle('app:openDir', () => {
     shell.openPath(licensing.dir);
     return true;
-  }, false);
+  });
 
   handle('store:stats', () => ({ stats: store.stats(), limits: (getState().licence || {}).limits || {} }));
   handle('store:clients', (q) => store.listClients(q));
@@ -106,14 +89,13 @@ function registerIpc({ licensing, store, getState, setState }) {
   });
 
   /* ---------- Usine : compiler un SaaS en .exe ---------- */
-  handle('factory:status', () => factory.status(), false);
+  handle('factory:status', () => factory.status());
   handle('factory:pickInput', () => factory.pickInput());
   handle('factory:pickRoot', () => factory.pickRoot());
   handle('factory:openDist', (dir) => factory.openDist(dir));
   handle('factory:cancel', () => factory.cancel());
   ipcMain.handle('factory:build', async (event, input) => {
     try {
-      requireLicence();
       return { ok: true, data: factory.build(input || {}, event.sender) };
     } catch (e) {
       return { ok: false, error: String(e && e.message ? e.message : e) };
@@ -121,7 +103,7 @@ function registerIpc({ licensing, store, getState, setState }) {
   });
 
   /* ---------- Emission : generer les cles client ---------- */
-  handle('keygen:status', () => keygen.status(), false);
+  handle('keygen:status', () => keygen.status());
   handle('keygen:list', () => keygen.list());
   handle('keygen:create', (opts) => keygen.create(opts));
   handle('keygen:bind', (input) => keygen.bind(input));
@@ -145,7 +127,7 @@ function registerIpc({ licensing, store, getState, setState }) {
   handle('keygen:saveKey', (input) => keygen.saveKey(input));
 
   /* ---------- Relais : activation a distance ---------- */
-  handle('relay:status', () => relay.status(), false);
+  handle('relay:status', () => relay.status());
   handle('relay:state', async () => {
     const info = relay.status();
     const res = await relay.state();

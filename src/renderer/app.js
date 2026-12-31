@@ -161,7 +161,10 @@ function paintChrome() {
   $('#side-plan').textContent = (lic.plan || '—') + (lic.customer ? ' · ' + lic.customer.name : '');
   $('#side-machine').textContent = 'Machine ' + (st.machineCode || '');
   const pill = $('#side-lic');
-  if (!st.valid) {
+  if (st.free) {
+    pill.className = 'lic-pill';
+    pill.textContent = 'Accès libre';
+  } else if (!st.valid) {
     pill.className = 'lic-pill bad';
     pill.textContent = 'Licence bloquée';
   } else if (st.trial) {
@@ -1408,6 +1411,29 @@ function renderLicence() {
   const l = st.licence || {};
   const c = l.customer || {};
   const left = st.daysLeft;
+  if (st.free) {
+    $('#lic-details').innerHTML = `<div class="panel-head"><h3>Licence Console admin</h3><span class="badge ok">accès libre</span></div>
+    <div class="kv">
+      <b>Mode</b><span>Console administrateur — aucune activation requise</span>
+      <b>Bénéficiaire</b><span>SassOmar Admin</span>
+      <b>Formule</b><span>Admin — toutes les fonctions</span>
+      <b>Limites</b><span>Aucune (clients, appareils et émissions illimités)</span>
+      <b>Clé fabricant</b><span class="mono">${esc(st.vendorKey)}</span>
+      <b>Emplacement</b><span>${esc(S.info && S.info.portable ? 'Application portable (dossier copiable)' : 'Installation classique')}</span>
+    </div>`;
+    $('#lic-bindings').innerHTML = '<tbody><tr><td class="mini">Aucune machine liée : la Console admin fonctionne sur tout PC où l\'exe est copié.</td></tr></tbody>';
+    $('#lic-security').innerHTML = '<div class="kv">'
+      + '<b>Émission des clés</b><span><span class="badge ok">incluse dans cette Console</span></span>'
+      + '<b>Clé privée</b><span><span class="badge gold">scellée dans l\'exe à la compilation</span></span>'
+      + '<b>Portée</b><span>Les clés SASSO1 signées ici ne sont valables que sur les SaaS compilés depuis le même clone</span>'
+      + '</div>' + `<p class="mini mt10">Code machine de ce poste : <b class="mono">${esc(st.machineCode)}</b></p>`;
+    $('#lic-actions').classList.add('hidden');
+    $('#lic-replace').classList.add('hidden');
+    $('#lic-free-note').classList.remove('hidden');
+    return;
+  }
+  $('#lic-free-note').classList.add('hidden');
+  $('#lic-actions').classList.remove('hidden');
   const stateBadge = !st.valid
     ? '<span class="badge bad">bloquée</span>'
     : st.trial
@@ -1464,7 +1490,7 @@ async function renderSettings() {
   $('#s-about').innerHTML = `
     <b>Version</b><span>${esc(info.version || '—')}</span>
     <b>Exécution</b><span>${esc(mode)}</span>
-    <b>Licence</b><span>${esc(l.lid || '—')} · ${esc(l.plan || '—')}${l.customer && l.customer.name ? ' · ' + esc(l.customer.name) : ''}</span>
+    <b>Licence</b><span>${st.free ? 'Console admin — accès libre (aucune activation)' : esc(l.lid || '—') + ' · ' + esc(l.plan || '—') + (l.customer && l.customer.name ? ' · ' + esc(l.customer.name) : '')}</span>
     <b>Expiration</b><span>${esc(l.expires || '—')}</span>
     <b>Code machine</b><span class="mono">${esc(st.machineCode || '—')}</span>
     <b>Clé fabricant</b><span class="mono">${esc(st.vendorKey || '—')}</span>`;

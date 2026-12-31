@@ -13,7 +13,9 @@ files:
   - "!**/*.map"
   - "!src/main/selftest.js"
   - "!src/main/shots.js"
-  - "!src/shared/vendor.js"
+extraResources:
+  - from: vendor/vendor-keys.json
+    to: vendor-keys.json
 extraMetadata:
   name: sassomar-console
 win:

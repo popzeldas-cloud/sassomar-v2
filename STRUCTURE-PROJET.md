@@ -220,8 +220,12 @@ gate avec « Licence révoquée » et n'efface aucune donnée du client.
 
 ### 3.6 Émission (registre vendeur)
 
-Le module `src/shared/vendor.js` (clé privée) est **chargé paresseusement** par `keygen.js` : absent
-d'une installation livrée, l'onglet Émission affiche « Module vendeur absent de cette installation ».
+Le module `src/shared/vendor.js` est embarqué dans la Console compilée : `keygen.js` le charge
+paresseusement et le registre vendeur vit dans `%ProgramData%\SassOmarVendor\` (clé privée
+`vendor-keys.json` scellée dans l'exe à la compilation via `extraResources`, copiée au 1er
+lancement, + `licences.json`). En développement (`npm start`, CLI), le registre reste dans le
+dossier `vendor/` du dépôt. La Console admin est en **accès libre** (`freeStatus()` : aucune
+licence ni gate) et l'onglet Émission fonctionne dans l'exe.
 `summary(row)` expose au rendu : `lid, name, phone, plan, slots, used, machines[], issued, expires,
 expiresAt, revoked, revokes[{id,machine,issuedAt}], trial, note, lastKey`.
 `bind` refuse une licence révoquée (`assertNotRevoked`), `revoke` est idempotent, `setSlots`,

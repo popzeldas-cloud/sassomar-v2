@@ -105,8 +105,7 @@ if (!gotLock) {
     session.defaultSession.setPermissionRequestHandler((wc, permission, cb) => cb(false));
     licensing = new LicenseManager();
     store = new Store(licensing.dir);
-    await licensing.load();
-    state = await licensing.status();
+    state = await licensing.freeStatus();
     registerIpc({
       licensing,
       store,
@@ -124,17 +123,6 @@ if (!gotLock) {
       }
       app.exit(code);
       return;
-    }
-    const activateArg = process.argv.find((a) => a.startsWith('--activate='));
-    if (activateArg) {
-      const res = await licensing.activate(activateArg.slice('--activate='.length));
-      store.logAccess({ result: res.ok ? 'activation-cli' : 'activation-cli-echouee', reason: res.message || '' });
-      console.log('ACTIVATE ' + (res.ok ? 'OK' : 'ECHEC') + ' : ' + (res.message || ''));
-      if (!app.isPackaged) {
-        app.exit(res.ok ? 0 : 1);
-        return;
-      }
-      state = await licensing.status();
     }
     createWindow();
     store.logAccess({ result: state.valid ? 'demarrage' : 'demarrage-verrouille', reason: (state.errors || [])[0] || '' });

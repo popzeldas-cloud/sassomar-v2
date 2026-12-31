@@ -230,6 +230,38 @@ class LicenseManager {
     };
   }
 
+  // La Console admin est en acces libre : aucune licence ni activation ne la verrouille.
+  async freeStatus() {
+    const factors = await this.machine();
+    return {
+      activated: true,
+      valid: true,
+      free: true,
+      trial: false,
+      daysLeft: null,
+      errors: [],
+      warnings: [],
+      loadError: null,
+      foreign: false,
+      machineCode: factors ? factors.code : '(illisible)',
+      degraded: Boolean(factors && factors.degraded),
+      dataDir: this.dir,
+      vendorKey: this.publicKey ? this.publicKey.kid : 'ABSENTE',
+      licence: {
+        lid: 'CONSOLE-LIBRE',
+        plan: 'Admin',
+        customer: { name: 'SassOmar Admin' },
+        slots: 0,
+        boundCount: 0,
+        bindings: [],
+        issued: '—',
+        expires: 'Illimitée',
+        features: ['console', 'clients', 'appareils', 'usine', 'emission', 'relais'],
+        limits: {}
+      }
+    };
+  }
+
   deactivate() {
     if (fs.existsSync(this.licFile)) fs.unlinkSync(this.licFile);
     if (fs.existsSync(this.twinFile)) fs.unlinkSync(this.twinFile);
