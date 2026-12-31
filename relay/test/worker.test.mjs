@@ -30,6 +30,7 @@ function setup(shared) {
   let ready = Promise.resolve();
   const ctx = {
     storage: {
+      get: async (k) => store.get(k),
       list: async ({ prefix } = {}) => new Map([...store].filter(([k]) => !prefix || k.startsWith(prefix))),
       put: async (k, v) => { store.set(k, v); },
       delete: async (k) => { store.delete(k); }
@@ -387,4 +388,156 @@ test('revocation * : ack par code seulement, la diffusion continue pour les autr
   const b2 = await beat(CODE2, S2, 60, ip);
   assert.equal(b2.status, 200);
   assert.deepEqual(b2.body.revokes, [{ id, lid: LID, key, acked: false }]);
+});
+
+/* ---------- espaces personnels (/t/<tenant>/...) ---------- */
+
+const TA = 'a1'.repeat(16);
+const TB = 'b2'.repeat(16);
+const TOKEN_A = 'jeton-personnel-a-0123456789abcdef';
+const TOKEN_B = 'jeton-personnel-b-0123456789abcdef';
+
+function makeDo(store, env) {
+  let ready = Promise.resolve();
+  const ctx = {
+    storage: {
+      get: async (k) => store.get(k),
+      list: async ({ prefix } = {}) => new Map([...store].filter(([k]) => !prefix || k.startsWith(prefix))),
+      put: async (k, v) => { store.set(k, v); },
+      delete: async (k) => { store.delete(k); }
+    },
+    blockConcurrencyWhile: (fn) => { ready = Promise.resolve(fn()); }
+  };
+  const relay = new Relay(ctx, env);
+  return { relay, ready, store };
+}
+
+function setupMulti() {
+  const dos = new Map();
+  const env = {
+    ADMIN_TOKEN: TOKEN,
+    RELAY: {
+      idFromName: (name) => name,
+      get: (name) => ({
+        fetch: (r) => {
+          if (!dos.has(name)) dos.set(name, makeDo(new Map(), env));
+          const entry = dos.get(name);
+          return entry.ready.then(() => entry.relay.fetch(r));
+        }
+      })
+    }
+  };
+  const call = async (method, path, { body, headers } = {}) => {
+    const res = await worker.fetch(new Request('https://relais.test' + path, {
+      method,
+      headers: { 'content-type': 'application/json', ...headers },
+      body: body === undefined ? undefined : (typeof body === 'string' ? body : JSON.stringify(body))
+    }), env);
+    let data = null;
+    try { data = await res.json(); } catch { /* corps non JSON */ }
+    return { status: res.status, body: data };
+  };
+  const enroll = (tenant, token) => call('POST', '/t/' + tenant + '/admin/enroll', { body: { token } });
+  const adminOf = (tenant, token, method, path, body) => call(method, '/t/' + tenant + path, {
+    body, headers: { authorization: 'Bearer ' + token }
+  });
+  const beatOf = (tenant, code, secret, interval = 5, ip = '10.8.0.1') => call('POST', '/t/' + tenant + '/presence', {
+    body: { code, app: 'Facturo', version: '1.0.0', platform: 'win32', interval },
+    headers: { 'x-post-secret': secret, 'cf-connecting-ip': ip }
+  });
+  return { call, enroll, adminOf, beatOf, dos };
+}
+
+test('espaces : inscription du jeton admin, refus avant inscription ou avec un autre jeton', async () => {
+  const { call, enroll, adminOf } = setupMulti();
+  const before = await adminOf(TA, TOKEN_A, 'GET', '/admin/state');
+  assert.equal(before.status, 401);
+  assert.equal(before.body.error, 'non inscrit');
+
+  assert.deepEqual(await enroll(TA, TOKEN_A), { status: 200, body: { ok: true } });
+  assert.deepEqual(await enroll(TA, TOKEN_A), { status: 200, body: { ok: true } });
+  assert.equal((await enroll(TA, TOKEN_B)).status, 409);
+  assert.equal((await enroll(TA, 'court')).status, 400);
+
+  assert.equal((await adminOf(TA, TOKEN_A, 'GET', '/admin/state')).status, 200);
+  assert.equal((await adminOf(TA, TOKEN_B, 'GET', '/admin/state')).status, 401);
+  assert.equal((await adminOf(TA, TOKEN, 'GET', '/admin/state')).status, 401);
+
+  // le jeton d'un espace n'ouvre pas le relais global, et ADMIN_TOKEN n'ouvre pas un espace
+  assert.equal((await call('GET', '/admin/state', { headers: { authorization: 'Bearer ' + TOKEN } })).status, 200);
+  assert.equal((await call('GET', '/admin/state', { headers: { authorization: 'Bearer ' + TOKEN_A } })).status, 401);
+  assert.equal((await call('POST', '/admin/enroll', { body: { token: TOKEN_A } })).status, 404);
+  assert.equal((await call('GET', '/t/XYZ/admin/state')).status, 404);
+});
+
+test('espaces : postes, enveloppes et revocations isoles par locataire', async () => {
+  const { call, enroll, adminOf, beatOf } = setupMulti();
+  await enroll(TA, TOKEN_A);
+  await enroll(TB, TOKEN_B);
+  const ip = '10.8.1.1';
+
+  const pa = await beatOf(TA, CODE, S1, 5, ip);
+  assert.deepEqual(pa.body, { ok: true, pending: false, revokes: [] });
+  // le meme code dans B a son propre secret, independant de celui enregistre dans A
+  assert.equal((await beatOf(TA, CODE, S2, 5, '10.8.1.4')).status, 403);
+  assert.equal((await beatOf(TB, CODE, S2, 5, '10.8.1.2')).status, 200);
+  assert.equal((await beatOf(TB, CODE, S1, 5, '10.8.1.2')).status, 403);
+  const GCODE = 'GGGG-1111-2222-3333';
+  assert.equal((await call('POST', '/presence', {
+    body: { code: GCODE, interval: 5 },
+    headers: { 'x-post-secret': S2, 'cf-connecting-ip': '10.8.1.3' }
+  })).status, 200);
+
+  let sa = await adminOf(TA, TOKEN_A, 'GET', '/admin/state');
+  let sb = await adminOf(TB, TOKEN_B, 'GET', '/admin/state');
+  const sg = await call('GET', '/admin/state', { headers: { authorization: 'Bearer ' + TOKEN } });
+  assert.deepEqual(sa.body.posts.map((p) => p.code), [CODE]);
+  assert.deepEqual(sb.body.posts.map((p) => p.code), [CODE]);
+  assert.deepEqual(sg.body.posts.map((p) => p.code), [GCODE]);
+
+  // envoi : chaque Console ne voit que son enveloppe
+  assert.equal((await adminOf(TA, TOKEN_A, 'POST', '/admin/send', { code: CODE, key: KEY, deliveryId: DELIVERY })).status, 200);
+  advance(2000);
+  const pendA = await beatOf(TA, CODE, S1);
+  assert.equal(pendA.body.pending, true);
+  const pendB = await beatOf(TB, CODE, S2, 5, '10.8.1.2');
+  assert.equal(pendB.body.pending, false);
+  const boxA = await call('GET', '/t/' + TA + '/inbox?code=' + CODE, { headers: { 'x-post-secret': S1 } });
+  assert.deepEqual(boxA.body.envelope, { deliveryId: DELIVERY, key: KEY });
+  const boxB = await call('GET', '/t/' + TB + '/inbox?code=' + CODE, { headers: { 'x-post-secret': S2 } });
+  assert.deepEqual(boxB.body, { ok: true, envelope: null });
+
+  // revocation : l'ordre depose dans A n'apparait que chez A
+  const LID = 'SO-TENANT-A-0001';
+  const key = order({ lid: LID, machine: CODE });
+  assert.equal((await adminOf(TA, TOKEN_A, 'POST', '/admin/revoke', { code: CODE, key })).status, 200);
+  assert.equal((await adminOf(TB, TOKEN_A, 'POST', '/admin/revoke', { code: CODE, key })).status, 401);
+  advance(2000);
+  const revA = await beatOf(TA, CODE, S1);
+  assert.deepEqual(revA.body.revokes, [{ id: LID + '@' + CODE, lid: LID, key, acked: false }]);
+  const revB = await beatOf(TB, CODE, S2, 5, '10.8.1.2');
+  assert.deepEqual(revB.body.revokes, []);
+  sa = await adminOf(TA, TOKEN_A, 'GET', '/admin/state');
+  sb = await adminOf(TB, TOKEN_B, 'GET', '/admin/state');
+  assert.deepEqual(sa.body.revokes.map((r) => r.id), [LID + '@' + CODE]);
+  assert.deepEqual(sb.body.revokes, []);
+});
+
+test('espaces : l inscription survit au redemarrage du Durable Object', async () => {
+  const { enroll, dos } = setupMulti();
+  assert.equal((await enroll(TA, TOKEN_A)).status, 200);
+  const store = dos.get('tenant:' + TA).store;
+  assert.ok(store.has('admin:hash'));
+
+  const again = makeDo(store, { ADMIN_TOKEN: TOKEN });
+  await again.ready;
+  const state = (token) => again.relay.fetch(new Request('https://relais.test/t/' + TA + '/admin/state', {
+    headers: { authorization: 'Bearer ' + token }
+  }));
+  assert.equal((await state(TOKEN_A)).status, 200);
+  assert.equal((await state(TOKEN_B)).status, 401);
+  const clash = await again.relay.fetch(new Request('https://relais.test/t/' + TA + '/admin/enroll', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ token: TOKEN_B })
+  }));
+  assert.equal(clash.status, 409);
 });

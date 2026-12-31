@@ -1193,6 +1193,7 @@ async function refreshRelay(force) {
     const res = await window.sass.relay.state();
     R.configured = Boolean(res.configured);
     R.url = res.url || '';
+    R.tenant = res.tenant || '';
     R.posts = res.posts || [];
     R.unknown = res.unknown || [];
     R.error = '';
@@ -1208,8 +1209,8 @@ async function refreshRelay(force) {
 function renderRelay() {
   const R = S.relay;
   $('#relay-sub').textContent = R.configured
-    ? 'Relais : ' + R.url + (R.lastOk ? ' · actualisé à ' + new Date(R.lastOk).toLocaleTimeString('fr-FR') : '')
-    : 'Relais non configuré — déposez vendor/relais.json (url + token admin) sur ce PC du fabricant.';
+    ? 'Relais : ' + R.url + (R.tenant ? ' · espace personnel de cette Console' : '') + (R.lastOk ? ' · actualisé à ' + new Date(R.lastOk).toLocaleTimeString('fr-FR') : '')
+    : 'Relais indisponible — identité personnelle non générée sur ce PC.';
   $('#relay-alert').innerHTML = R.error
     ? `<div class="alert bad">${esc(R.error)}</div>`
     : (!R.configured ? '<div class="alert warn">Sans relais, l\'activation à distance est indisponible : les clés restent activables à la main.</div>' : '');
@@ -1506,8 +1507,8 @@ async function paintRelaySettings() {
       ? 'Jeton enregistré (laisser vide pour le conserver)'
       : 'Coller ADMIN_TOKEN';
     $('#s-relay-state').textContent = rs.configured
-      ? 'Configuré (' + (rs.source === 'reglages' ? 'réglages de cette Console' : 'fichier vendor/relais.json') + ') : ' + rs.url
-      : "Non configuré : renseignez l'URL et le jeton, ou déposez vendor/relais.json sur ce PC.";
+      ? 'Configuré (' + (rs.source === 'reglages' ? 'réglages de cette Console' : 'identité personnelle de ce PC') + ') : ' + rs.url
+      : "Non configuré : renseignez l'URL et le jeton (laisser vide = identité personnelle automatique).";
   } catch (e) {
     $('#s-relay-state').textContent = 'État du relais indisponible : ' + e.message;
   }
@@ -1671,10 +1672,10 @@ document.addEventListener('DOMContentLoaded', () => {
     btn.disabled = false;
   };
   $('#btn-clear-relay').onclick = async () => {
-    if (!confirm("Oublier l'URL et le jeton enregistrés dans les réglages ?\nvendor/relais.json redevient la configuration utilisée.")) return;
+    if (!confirm("Oublier l'URL et le jeton enregistrés dans les réglages ?\nL'identité personnelle de ce PC (relais.json) redevient la configuration utilisée.")) return;
     try {
       const rs = await window.sass.relay.clearConfig();
-      toast(rs.configured ? 'Réglages effacés — vendor/relais.json utilisé' : 'Réglages effacés — relais non configuré');
+      toast(rs.configured ? 'Réglages effacés — identité personnelle utilisée' : 'Réglages effacés — relais non configuré');
       await paintRelaySettings();
     } catch (e) { toast(e.message, 'bad'); }
   };

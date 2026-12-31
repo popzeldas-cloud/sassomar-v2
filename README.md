@@ -48,10 +48,14 @@ fonctionne dans la Console exe. Conséquence : toute personne qui possède cet e
 des clés SASSO1 valables pour les SaaS compilés depuis ce clone.
 ⚠️ Dans l'exe, le registre vendeur vit dans `%ProgramData%\SassOmarVendor\` (clé copiée au
 1er lancement + `licences.json`) ; `npm start` utilise le dossier `vendor/` du dépôt.
-⚠️ Si `vendor/relais.json` (URL + jeton admin du relais) existe au moment du `dist`, il est lui
-aussi scellé dans l'exe (`resources/relais.json`) et copié au 1er lancement dans
-`%ProgramData%\SassOmarVendor\relais.json` : l'onglet **Relais** est configuré d'emblée.
-Absent, le relais se renseigne dans **Réglages → Relais** (jamais réaffiché).
+⚠️ Relais : chaque Console a son **espace personnel** sur le relais partagé. Au 1er lancement,
+la Console génère une identité (`relais.json` : `tenant` + jeton admin) dans
+`%ProgramData%\SassOmarVendor\` — rien à configurer, aucun compte Cloudflare. L'espace
+s'inscrit tout seul au 1er appel ; ses postes, clés en attente et révocations sont isolés
+des autres Consoles. Les applications compilées par cette Console reçoivent son `tenant`
+(`SASSOMAR_RELAY_TENANT` → `relay-config.json`) et parlent au même espace. Un fichier
+`relais.json` existant (ex. `vendor/relais.json` en dev) est conservé et reçoit son tenant.
+**Réglages → Relais** reste disponible pour pointer vers un autre relais (prioritaire).
 
 ## 2. Émettre une licence pour un client
 

@@ -10,6 +10,7 @@ const ID_RE = /^[a-f0-9]{16,64}$/;
 const ORDER_PREFIX = 'SASSOR1';
 const ORDER_LID_RE = /^SO-[A-Z0-9-]{4,}$/;
 const B64U_RE = /^[A-Za-z0-9_-]+$/;
+const TENANT_RE = /^\/t\/([a-f0-9]{16,40})(\/.*)$/;
 const ENVELOPE_TTL = 60 * 1000;
 const ACK_TTL = 60 * 1000;
 const PRESENCE_TTL = 10 * 60 * 1000;
@@ -80,9 +81,12 @@ export class Relay {
     // Ordres de revocation : machine (ou '*') -> [{ id, lid, machine, issuedAt, key, ackedAt, ackedBy }]
     // Durables sous "revoke:<machine>", jamais purges par un ack (tombstones).
     this.revokes = new Map();
+    this.adminHash = null; // sha256 du jeton admin d'un espace locataire (/t/<tenant>/...) ; le global lit env.ADMIN_TOKEN
     this.ipWindow = new Map(); // ip -> { start, count }
     this.adminWindow = { start: 0, count: 0 };
     ctx.blockConcurrencyWhile(async () => {
+      const admin = await ctx.storage.get('admin:hash');
+      if (admin) this.adminHash = String(admin);
       const stored = await ctx.storage.list({ prefix: 'secret:' });
       for (const [k, v] of stored) this.secrets.set(k.slice('secret:'.length), String(v));
       const orders = await ctx.storage.list({ prefix: 'revoke:' });
@@ -125,14 +129,19 @@ export class Relay {
     const url = new URL(request.url);
     const method = request.method;
     const ip = request.headers.get('CF-Connecting-IP') || '0.0.0.0';
+    const m = TENANT_RE.exec(url.pathname);
+    const tenant = m ? m[1] : '';
+    const path = m ? m[2] : url.pathname;
     try {
-      if (method === 'POST' && url.pathname === '/presence') return await this.onPresence(request, ip);
-      if (method === 'GET' && url.pathname === '/inbox') return await this.onInbox(request, url);
-      if (method === 'POST' && url.pathname === '/ack') return await this.onAck(request);
-      if (method === 'GET' && url.pathname === '/admin/state') return await this.admin(request, () => this.state());
-      if (method === 'POST' && url.pathname === '/admin/send') return await this.admin(request, () => this.send(request));
-      if (method === 'POST' && url.pathname === '/admin/revoke') return await this.admin(request, () => this.adminRevoke(request));
-      if (method === 'POST' && url.pathname === '/admin/reset') return await this.admin(request, () => this.reset(request));
+      if (url.pathname.startsWith('/t/') && !tenant) return json({ ok: false, error: 'introuvable' }, 404);
+      if (method === 'POST' && path === '/admin/enroll') return await this.enroll(request, tenant);
+      if (method === 'POST' && path === '/presence') return await this.onPresence(request, ip);
+      if (method === 'GET' && path === '/inbox') return await this.onInbox(request, url);
+      if (method === 'POST' && path === '/ack') return await this.onAck(request);
+      if (method === 'GET' && path === '/admin/state') return await this.admin(request, tenant, () => this.state());
+      if (method === 'POST' && path === '/admin/send') return await this.admin(request, tenant, () => this.send(request));
+      if (method === 'POST' && path === '/admin/revoke') return await this.admin(request, tenant, () => this.adminRevoke(request));
+      if (method === 'POST' && path === '/admin/reset') return await this.admin(request, tenant, () => this.reset(request));
       return json({ ok: false, error: 'introuvable' }, 404);
     } catch {
       return json({ ok: false, error: 'erreur interne' }, 500);
@@ -162,17 +171,45 @@ export class Relay {
     return { ok: ctEqual(known, hash), status: 403, hash };
   }
 
-  async admin(request, fn) {
-    const expected = this.env.ADMIN_TOKEN;
-    if (!expected) return json({ ok: false, error: 'relais non configure' }, 503);
+  allowAdmin() {
     const now = Date.now();
     if (now - this.adminWindow.start >= 60000) this.adminWindow = { start: now, count: 0 };
     this.adminWindow.count += 1;
-    if (this.adminWindow.count > 60) return json({ ok: false, error: 'limite' }, 429);
+    return this.adminWindow.count <= 60;
+  }
+
+  async admin(request, tenant, fn) {
+    if (!this.allowAdmin()) return json({ ok: false, error: 'limite' }, 429);
     const header = request.headers.get('Authorization') || '';
     const given = header.startsWith('Bearer ') ? header.slice(7).trim() : '';
-    if (!ctEqual(given, expected)) return json({ ok: false, error: 'refuse' }, 401);
+    if (tenant) {
+      if (!this.adminHash) return json({ ok: false, error: 'non inscrit' }, 401);
+      const hash = await sha256hex(given);
+      if (!ctEqual(hash, this.adminHash)) return json({ ok: false, error: 'refuse' }, 401);
+    } else {
+      const expected = this.env.ADMIN_TOKEN;
+      if (!expected) return json({ ok: false, error: 'relais non configure' }, 503);
+      if (!ctEqual(given, expected)) return json({ ok: false, error: 'refuse' }, 401);
+    }
     return fn();
+  }
+
+  // Espace personnel : le premier jeton presente inscrit son empreinte dans le Durable Object.
+  // Ensuite seul ce jeton passe ; un autre jeton est refuse (409) sans rien ecraser.
+  async enroll(request, tenant) {
+    if (!tenant) return json({ ok: false, error: 'introuvable' }, 404);
+    if (!this.allowAdmin()) return json({ ok: false, error: 'limite' }, 429);
+    const body = await readJson(request);
+    const token = body && typeof body.token === 'string' ? body.token.trim() : '';
+    if (token.length < 16 || token.length > 200) return json({ ok: false, error: 'requete invalide' }, 400);
+    const hash = await sha256hex(token);
+    if (this.adminHash) {
+      if (ctEqual(hash, this.adminHash)) return json({ ok: true });
+      return json({ ok: false, error: 'deja inscrit' }, 409);
+    }
+    this.adminHash = hash;
+    await this.ctx.storage.put('admin:hash', hash);
+    return json({ ok: true });
   }
 
   /* ---------- routes publiques (poste client) ---------- */
@@ -385,6 +422,13 @@ export class Relay {
 
 export default {
   async fetch(request, env) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith('/t/')) {
+      const m = TENANT_RE.exec(url.pathname);
+      if (!m) return json({ ok: false, error: 'introuvable' }, 404);
+      return env.RELAY.get(env.RELAY.idFromName('tenant:' + m[1])).fetch(request);
+    }
+    // Espace global historique (clients compiles avant les espaces personnels).
     const id = env.RELAY.idFromName('sassomar');
     return env.RELAY.get(id).fetch(request);
   }

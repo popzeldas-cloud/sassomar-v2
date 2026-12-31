@@ -7,9 +7,9 @@ const { makeKeygen } = require('./keygen');
 const { makeRelay } = require('./relay');
 
 function registerIpc({ licensing, store, getState, setState }) {
-  const factory = makeFactory({ store });
   const keygen = makeKeygen();
   const relay = makeRelay({ keygen, store });
+  const factory = makeFactory({ store, relay });
   // La Console admin est en acces libre : toutes les fonctions sont disponibles sans licence.
   const handle = (channel, fn) => {
     ipcMain.handle(channel, async (event, input) => {

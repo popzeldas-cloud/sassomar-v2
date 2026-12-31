@@ -1,16 +1,29 @@
 'use strict';
 
-// URL publique du relais SassOmar : fichier a cote (relay-config.json), recopie tel quel par l'Usine.
-// Pour changer de compte Cloudflare : modifier ce fichier puis recompiler les applications clients.
-function configuredUrl() {
+// URL publique du relais SassOmar et espace personnel (tenant) : fichier a cote (relay-config.json),
+// recopie par l'Usine qui y ajoute le tenant de la Console qui compile.
+const TENANT_RE = /^[a-f0-9]{16,40}$/;
+function configured() {
   try {
     const raw = JSON.parse(require('node:fs').readFileSync(require('node:path').join(__dirname, 'relay-config.json'), 'utf8'));
-    return String(raw.url || '').trim().replace(/\/+$/, '');
+    const url = String(raw.url || '').trim().replace(/\/+$/, '');
+    const t = String(raw.tenant || '').trim().toLowerCase();
+    return { url, tenant: TENANT_RE.test(t) ? t : '' };
   } catch {
-    return '';
+    return { url: '', tenant: '' };
   }
 }
-const RELAY_URL = configuredUrl() || 'https://sassomar-relais.sassomar.workers.dev';
+const CFG = configured();
+const RELAY_URL = CFG.url || 'https://sassomar-relais.sassomar.workers.dev';
+const RELAY_TENANT = CFG.tenant;
+
+function resolveTenant(isPackaged) {
+  if (!isPackaged && process.env.SASSOMAR_RELAY_TENANT) {
+    const t = String(process.env.SASSOMAR_RELAY_TENANT).trim().toLowerCase();
+    return TENANT_RE.test(t) ? t : '';
+  }
+  return RELAY_TENANT;
+}
 
 const FAST_MS = 5000;
 const SLOW_MS = 60000;
@@ -43,6 +56,7 @@ class Relay {
     this.platform = platform || '';
     this.isPackaged = Boolean(isPackaged);
     this.base = resolveBase(this.isPackaged);
+    this.tenant = resolveTenant(this.isPackaged);
     this.enabled = isEnabled(this.isPackaged, this.code) && /^[a-f0-9]{32,128}$/i.test(this.secret);
     this.onEnvelope = onEnvelope || (async () => {});
     this.onNotice = onNotice || (() => {});
@@ -85,7 +99,7 @@ class Relay {
     const t = setTimeout(() => ctrl.abort(), 8000);
     if (t.unref) t.unref();
     try {
-      const res = await fetch(this.base + route, {
+      const res = await fetch(this.base + (this.tenant ? '/t/' + this.tenant : '') + route, {
         method,
         headers: { 'content-type': 'application/json', 'x-post-secret': this.secret },
         body: body ? JSON.stringify(body) : undefined,
@@ -140,4 +154,4 @@ class Relay {
   }
 }
 
-module.exports = { Relay, resolveBase, isEnabled, RELAY_URL };
+module.exports = { Relay, resolveBase, resolveTenant, isEnabled, RELAY_URL, RELAY_TENANT };

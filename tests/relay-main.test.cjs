@@ -50,9 +50,14 @@ function startServer(handler) {
 }
 
 test.after(() => {
+  delete process.env.SASSOMAR_RELAY_URL;
   for (const s of servers) { try { s.close(); } catch { /* deja ferme */ } }
   fs.rmSync(TMP, { recursive: true, force: true });
 });
+
+function readConfig() {
+  return JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+}
 
 const KEY_FILE = path.join(__dirname, '..', 'vendor', 'vendor-keys.json');
 const privateKey = fs.existsSync(KEY_FILE)
@@ -73,14 +78,75 @@ function fakeKeygen(entry) {
   return { list: () => (entry ? [entry] : []) };
 }
 
-test('relais non configure : status, state et send le signalent', async () => {
+test('identite personnelle : generee au 1er lancement si aucun fichier, stable ensuite', async () => {
+  const srv = await startServer((c) => {
+    if (c.url.endsWith('/admin/enroll')) return { body: { ok: true } };
+    return { body: { ok: true, posts: [{ code: CODE, ageMs: 1000, interval: 5 }] } };
+  });
   clearConfig();
+  process.env.SASSOMAR_RELAY_URL = srv.url;
+  try {
+    const relay = makeRelay({ keygen: fakeKeygen(null) });
+    const st = relay.status();
+    assert.equal(st.configured, true);
+    assert.equal(st.source, 'fichier');
+    assert.equal(st.url, srv.url);
+    assert.equal(st.hasToken, false);
+    assert.match(st.tenant, /^[a-f0-9]{32}$/);
+    const cfg = readConfig();
+    assert.deepEqual(cfg, { url: srv.url, tenant: st.tenant, token: cfg.token });
+    assert.match(cfg.token, /^[a-f0-9]{64}$/);
+    assert.equal(relay.tenant(), st.tenant);
+
+    // 1er appel admin : enrolement de l'espace, puis requete prefixee /t/<tenant>
+    const res = await relay.state();
+    assert.equal(res.configured, true);
+    assert.equal(res.tenant, st.tenant);
+    assert.equal(res.posts.length, 1);
+    assert.equal(srv.seen.length, 2);
+    assert.equal(srv.seen[0].method, 'POST');
+    assert.equal(srv.seen[0].url, '/t/' + st.tenant + '/admin/enroll');
+    assert.deepEqual(srv.seen[0].body, { token: cfg.token });
+    assert.equal(srv.seen[1].method, 'GET');
+    assert.equal(srv.seen[1].url, '/t/' + st.tenant + '/admin/state');
+    assert.equal(srv.seen[1].headers.authorization, 'Bearer ' + cfg.token);
+
+    // 2e appel : pas de nouvel enrolement ; un redemarrage garde la meme identite
+    await relay.state();
+    assert.equal(srv.seen.length, 3);
+    const again = makeRelay({ keygen: fakeKeygen(null) });
+    assert.equal(again.status().tenant, st.tenant);
+    await again.state();
+    assert.equal(srv.seen.length, 5); // nouvelle instance : enrolement idempotent puis state
+    assert.equal(srv.seen[3].url, '/t/' + st.tenant + '/admin/enroll');
+    assert.equal(srv.seen[4].url, '/t/' + st.tenant + '/admin/state');
+  } finally {
+    delete process.env.SASSOMAR_RELAY_URL;
+  }
+});
+
+test('identite personnelle : fichier existant sans tenant migre (meme URL, meme jeton)', async () => {
+  const srv = await startServer((c) => {
+    if (c.headers.authorization !== 'Bearer ' + TOKEN) return { status: 401, body: { ok: false } };
+    return { body: { ok: true, posts: [] } };
+  });
+  writeConfig(srv.url, TOKEN);
   const relay = makeRelay({ keygen: fakeKeygen(null) });
-  assert.deepEqual(relay.status(), { configured: false, url: '', source: '', hasToken: false });
-  assert.deepEqual(await relay.state(), { configured: false, posts: [], revokes: [] });
-  await assert.rejects(() => relay.send({ code: CODE }), /Relais non configuré/);
-  await assert.rejects(() => relay.revoke({ code: CODE, key: 'SASSOR1.a.b' }), /Relais non configuré/);
-  await assert.rejects(() => relay.reset(CODE), /Relais non configuré/);
+  const st = relay.status();
+  assert.match(st.tenant, /^[a-f0-9]{32}$/);
+  assert.deepEqual(readConfig(), { url: srv.url, tenant: st.tenant, token: TOKEN });
+  await relay.state();
+  assert.equal(srv.seen[0].url, '/t/' + st.tenant + '/admin/enroll');
+  assert.equal(srv.seen[1].url, '/t/' + st.tenant + '/admin/state');
+});
+
+test('identite personnelle : enrolement refuse (409) = message clair', async () => {
+  const srv = await startServer((c) => (c.url.endsWith('/admin/enroll')
+    ? { status: 409, body: { ok: false, error: 'deja inscrit' } }
+    : { body: { ok: true, posts: [] } }));
+  writeConfig(srv.url, TOKEN);
+  const relay = makeRelay({ keygen: fakeKeygen(null) });
+  await assert.rejects(() => relay.state(), /identité refusée/);
 });
 
 test('state : jeton admin en en-tete, reponse relayee', async () => {
@@ -94,9 +160,10 @@ test('state : jeton admin en en-tete, reponse relayee', async () => {
   const res = await relay.state();
   assert.equal(res.configured, true);
   assert.deepEqual(res.posts, posts);
-  assert.equal(srv.seen[0].method, 'GET');
-  assert.equal(srv.seen[0].url, '/admin/state');
-  assert.equal(srv.seen[0].headers.authorization, 'Bearer ' + TOKEN);
+  const stateCall = srv.seen.find((c) => c.url.endsWith('/admin/state'));
+  assert.equal(stateCall.method, 'GET');
+  assert.equal(stateCall.url, '/t/' + res.tenant + '/admin/state');
+  assert.equal(stateCall.headers.authorization, 'Bearer ' + TOKEN);
 });
 
 test('mauvais jeton : refuse par le relais', async () => {
@@ -168,7 +235,8 @@ test('send : cle expiree refusee avant tout envoi', { skip: needsKeys }, async (
 
 test('send : cle valide envoyee au relais avec code, cle et deliveryId', { skip: needsKeys }, async () => {
   const srv = await startServer((c) => {
-    if (c.method === 'POST' && c.url === '/admin/send') return { body: { ok: true } };
+    if (c.method === 'POST' && c.url.endsWith('/admin/enroll')) return { body: { ok: true } };
+    if (c.method === 'POST' && c.url.endsWith('/admin/send')) return { body: { ok: true } };
     return { status: 404, body: { ok: false } };
   });
   writeConfig(srv.url, TOKEN);
@@ -178,15 +246,20 @@ test('send : cle valide envoyee au relais avec code, cle et deliveryId', { skip:
   assert.equal(res.lid, 'SO-TEST-0001');
   assert.equal(res.code, CODE);
   assert.match(res.deliveryId, /^[a-f0-9]{32}$/);
-  assert.equal(srv.seen.length, 1);
-  assert.equal(srv.seen[0].headers.authorization, 'Bearer ' + TOKEN);
-  assert.equal(srv.seen[0].body.code, CODE);
-  assert.equal(srv.seen[0].body.key, key);
-  assert.equal(srv.seen[0].body.deliveryId, res.deliveryId);
+  const sendCall = srv.seen.find((c) => c.url.endsWith('/admin/send'));
+  assert.equal(srv.seen.length, 2); // enrolement + envoi
+  assert.match(sendCall.url, /^\/t\/[a-f0-9]{32}\/admin\/send$/);
+  assert.equal(sendCall.headers.authorization, 'Bearer ' + TOKEN);
+  assert.equal(sendCall.body.code, CODE);
+  assert.equal(sendCall.body.key, key);
+  assert.equal(sendCall.body.deliveryId, res.deliveryId);
 });
 
 test('send : poste en mode 60 s ou trop ancien = 409 explicite', async () => {
-  const srv = await startServer(() => ({ status: 409, body: { ok: false, error: 'poste non joignable en direct' } }));
+  const srv = await startServer((c) => {
+    if (c.url.endsWith('/admin/enroll')) return { body: { ok: true } };
+    return { status: 409, body: { ok: false, error: 'poste non joignable en direct' } };
+  });
   writeConfig(srv.url, TOKEN);
   const key = privateKey ? makeKey() : 'SASSO1.eyJ2IjoxfQ.c2ln';
   const kg = fakeKeygen({ lid: 'SO-TEST-0001', name: 'Client Test', revoked: false, expiresAt: null, machines: [CODE], lastKey: key });
@@ -205,7 +278,7 @@ test('revoke : ordre depose sur /admin/revoke, state expose les ordres', async (
   const res = await relay.revoke({ code: CODE.toLowerCase(), key: order });
   assert.equal(res.ok, true);
   assert.equal(res.id, revokes[0].id);
-  const post = srv.seen.find((c) => c.url === '/admin/revoke');
+  const post = srv.seen.find((c) => c.url.endsWith('/admin/revoke'));
   assert.equal(post.method, 'POST');
   assert.equal(post.headers.authorization, 'Bearer ' + TOKEN);
   assert.deepEqual(post.body, { code: CODE, key: order });
@@ -221,9 +294,10 @@ test('reset : envoie le code et remonte les erreurs', async () => {
   writeConfig(srv.url, TOKEN);
   const relay = makeRelay({ keygen: fakeKeygen(null) });
   assert.deepEqual(await relay.reset(CODE.toLowerCase()), { ok: true });
-  assert.equal(srv.seen[0].method, 'POST');
-  assert.equal(srv.seen[0].url, '/admin/reset');
-  assert.deepEqual(srv.seen[0].body, { code: CODE });
+  assert.equal(srv.seen[0].url.endsWith('/admin/enroll'), true);
+  const resetCall = srv.seen.find((c) => c.url.endsWith('/admin/reset'));
+  assert.equal(resetCall.method, 'POST');
+  assert.deepEqual(resetCall.body, { code: CODE });
   writeConfig(srv.url, 'mauvais');
   await assert.rejects(() => relay.reset(CODE), /Jeton admin refusé/);
 });
@@ -243,18 +317,20 @@ test('reglages Console : prioritaires sur vendor/relais.json', async () => {
     ? { body: { ok: true, posts: [{ code: CODE, ageMs: 1000, interval: 5 }] } }
     : { status: 401, body: { ok: false } }));
   const relay = makeRelay({ keygen: fakeKeygen(null), store });
-  assert.deepEqual(relay.configure({ url: srv.url + '/', token: token2 }), { configured: true, url: srv.url, source: 'reglages', hasToken: true });
+  assert.deepEqual(relay.configure({ url: srv.url + '/', token: token2 }), { configured: true, url: srv.url, source: 'reglages', tenant: '', hasToken: true });
   assert.equal(store.getSetting('relay_token'), token2);
   atomic: {
     writeConfig('http://127.0.0.1:1', 'jeton-fichier-0123456789abcdef');
     const res = await relay.state();
     assert.equal(res.posts.length, 1);
+    assert.equal(srv.seen[0].url, '/admin/state');
     assert.equal(srv.seen[0].headers.authorization, 'Bearer ' + token2);
-    assert.deepEqual(relay.status(), { configured: true, url: srv.url, source: 'reglages', hasToken: true });
+    assert.deepEqual(relay.status(), { configured: true, url: srv.url, source: 'reglages', tenant: '', hasToken: true });
   }
   const after = relay.clearConfig();
   assert.equal(after.source, 'fichier');
   assert.equal(after.hasToken, false);
+  assert.match(after.tenant, /^[a-f0-9]{32}$/);
   await assert.rejects(() => relay.state(), /Relais injoignable/);
 });
 
@@ -266,7 +342,7 @@ test('reglages Console : validation URL et jeton, jeton vide conserve l existant
   assert.throws(() => relay.configure({ url: 'https://relais.exemple.workers.dev', token: '' }), /Jeton admin/);
   assert.throws(() => relay.configure({ url: 'https://relais.exemple.workers.dev', token: 'court' }), /Jeton admin/);
   const ok = relay.configure({ url: 'https://relais.exemple.workers.dev/', token: 'a'.repeat(32) });
-  assert.deepEqual(ok, { configured: true, url: 'https://relais.exemple.workers.dev', source: 'reglages', hasToken: true });
+  assert.deepEqual(ok, { configured: true, url: 'https://relais.exemple.workers.dev', source: 'reglages', tenant: '', hasToken: true });
   const keep = relay.configure({ url: 'http://127.0.0.1:8787', token: '' });
   assert.equal(keep.url, 'http://127.0.0.1:8787');
   assert.equal(store.getSetting('relay_token'), 'a'.repeat(32));

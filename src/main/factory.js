@@ -22,7 +22,7 @@ function devRoot() {
   return path.join(__dirname, '..', '..');
 }
 
-function makeFactory({ store }) {
+function makeFactory({ store, relay }) {
   let child = null;
 
   const getRoot = () => {
@@ -86,11 +86,19 @@ function makeFactory({ store }) {
       if (sender && !sender.isDestroyed()) sender.send(channel, payload);
     };
 
+    // L'application compilee parle a l'espace personnel de cette Console (tenant transmis a l'Usine).
+    const env = { ...process.env };
+    delete env.SASSOMAR_RELAY_TENANT;
+    try {
+      const tenant = relay && relay.tenant ? relay.tenant() : '';
+      if (tenant) env.SASSOMAR_RELAY_TENANT = tenant;
+    } catch { /* identite indisponible : build sur l'espace global */ }
+
     // Node systeme : le fs patche d'Electron (ELECTRON_RUN_AS_NODE) casse la copie de la
     // distribution Electron a travers la jonction node_modules (ENOTDIR). Le depot vendeur a Node.
     child = spawn(NODE, args, {
       cwd: st.root,
-      env: { ...process.env },
+      env,
       windowsHide: true
     });
 

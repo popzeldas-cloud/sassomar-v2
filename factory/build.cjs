@@ -98,6 +98,14 @@ async function main() {
     console.log('  [2/4] assemblage de la coquille...');
     copyDir(path.join(SHELL, 'src'), path.join(staging, 'src'));
     fs.rmSync(path.join(staging, 'src', 'main', 'selftest.js'), { force: true });
+    // Espace personnel de la Console qui compile : recopie dans le relay-config.json du client.
+    const tenant = String(process.env.SASSOMAR_RELAY_TENANT || '').trim().toLowerCase();
+    if (/^[a-f0-9]{16,40}$/.test(tenant)) {
+      const cfgFile = path.join(staging, 'src', 'main', 'relay-config.json');
+      let cfg = {};
+      try { cfg = JSON.parse(fs.readFileSync(cfgFile, 'utf8')); } catch { /* fichier absent */ }
+      fs.writeFileSync(cfgFile, JSON.stringify({ ...cfg, tenant }, null, 2));
+    }
     const rootPkg = JSON.parse(fs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
     const pkg = JSON.parse(fs.readFileSync(path.join(SHELL, 'package.json'), 'utf8'));
     pkg.name = slug;

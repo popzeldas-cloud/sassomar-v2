@@ -2,7 +2,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
-const { Relay, resolveBase, isEnabled, RELAY_URL } = require('../shell/src/main/relay');
+const { Relay, resolveBase, resolveTenant, isEnabled, RELAY_URL, RELAY_TENANT } = require('../shell/src/main/relay');
 
 const CODE = 'MACH-0001-AAAA-BBBB';
 const SECRET = 'a'.repeat(64);
@@ -33,11 +33,13 @@ function startServer(handler) {
 
 test.after(() => {
   delete process.env.SASSOMAR_RELAY_URL;
+  delete process.env.SASSOMAR_RELAY_TENANT;
   for (const s of servers) { try { s.close(); } catch { /* deja ferme */ } }
 });
 
 function makeRelay(url, opts = {}) {
   process.env.SASSOMAR_RELAY_URL = url;
+  delete process.env.SASSOMAR_RELAY_TENANT;
   return new Relay({
     code: CODE, secret: SECRET, app: 'Facturo', version: '1.0.0', platform: 'win32',
     isPackaged: false, onEnvelope: async () => {}, onNotice: () => {}, ...opts
@@ -145,6 +147,32 @@ test('coupure reseau : le battement echoue sans exception', async () => {
   await relay.beat();
   relay.stop();
   assert.equal(relay.mode, 'off');
+});
+
+test('espace personnel : tenant du relay-config prefixe /presence et /inbox', async () => {
+  const TENANT = 'cd'.repeat(16);
+  const srv = await startServer((c) => (c.url.endsWith('/presence')
+    ? { body: { ok: true, pending: true } }
+    : { body: { ok: true, envelope: null } }));
+  process.env.SASSOMAR_RELAY_URL = srv.url;
+  process.env.SASSOMAR_RELAY_TENANT = TENANT;
+  const relay = new Relay({ code: CODE, secret: SECRET, app: 'Facturo', version: '1.0.0', platform: 'win32', isPackaged: false });
+  delete process.env.SASSOMAR_RELAY_TENANT;
+  assert.equal(relay.tenant, TENANT);
+  relay.mode = 'fast';
+  await relay.beat();
+  relay.stop();
+  assert.equal(srv.seen[0].url, '/t/' + TENANT + '/presence');
+  assert.equal(srv.seen[1].url, '/t/' + TENANT + '/inbox?code=' + CODE);
+  assert.equal(RELAY_TENANT, ''); // le relay-config du depot n'a pas de tenant : compilation legacy
+});
+
+test('espace personnel : tenant invalide ignore (relais global)', () => {
+  process.env.SASSOMAR_RELAY_TENANT = 'pas-un-tenant';
+  assert.equal(resolveTenant(false), '');
+  process.env.SASSOMAR_RELAY_TENANT = 'AB'.repeat(16);
+  assert.equal(resolveTenant(false), 'ab'.repeat(16));
+  delete process.env.SASSOMAR_RELAY_TENANT;
 });
 
 test('arret : plus aucun battement apres stop', async () => {
